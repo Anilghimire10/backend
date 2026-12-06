@@ -15,6 +15,10 @@ import { PaginationDto, paginate } from '../common/dto/pagination.dto';
 import { normalizeEmail } from '../common/email';
 import { TX_OPTS } from '../common/prisma-tx';
 import {
+  countryProfile,
+  defaultCapabilityRows,
+} from '../common/business-profile';
+import {
   DAY_MS,
   daysUntil,
   paymentPeriod,
@@ -308,6 +312,10 @@ export class PlatformService {
    * is emailed an invite and sets one through "Forgot password".
    */
   async createBusiness(actor: Actor, dto: CreateBusinessDto) {
+    if (!dto.country) {
+      throw new BadRequestException('Choose a country (Nepal or Japan)');
+    }
+    const profile = countryProfile(dto.country);
     const email = normalizeEmail(dto.ownerEmail);
     if (await this.prisma.user.findUnique({ where: { email } })) {
       throw new ConflictException('A user with this email already exists');
@@ -322,13 +330,21 @@ export class PlatformService {
         data: {
           name: dto.businessName,
           type: dto.type ?? BusinessType.OTHER,
+          country: dto.country,
+          timezone: profile.timezone,
           ...(dto.salesModel ? { salesModel: dto.salesModel } : {}),
-          ...(dto.currency ? { currency: dto.currency.toUpperCase() } : {}),
+          currency: (dto.currency ?? profile.currency).toUpperCase(),
           subscribedTo: dto.subscribedTo
             ? new Date(dto.subscribedTo)
             : trialEndsAt(trialDays),
         },
       });
+      const capabilities = defaultCapabilityRows(business.type);
+      if (capabilities.length) {
+        await tx.businessCapability.createMany({
+          data: capabilities.map((c) => ({ businessId: business.id, ...c })),
+        });
+      }
       const store = await tx.store.create({
         data: { businessId: business.id, name: 'Main Store' },
       });
@@ -341,8 +357,18 @@ export class PlatformService {
           passwordHash,
           role: UserRole.OWNER,
           emailVerified: true,
+          lastActiveBusinessId: business.id,
         },
         select: { id: true, email: true, name: true, role: true },
+      });
+      // Sign-in and authorization resolve access through the membership.
+      await tx.businessMember.create({
+        data: {
+          businessId: business.id,
+          userId: owner.id,
+          role: UserRole.OWNER,
+          storeId: store.id,
+        },
       });
       return { business, owner };
     }, TX_OPTS);
@@ -369,13 +395,27 @@ export class PlatformService {
 
   async updateBusiness(actor: Actor, id: string, dto: UpdateBusinessDto) {
     const before = await this.getBusinessOrThrow(id);
+    // A country change re-defaults currency and timezone unless this request
+    // overrides them, matching how onboarding fills them in.
+    const profile = dto.country ? countryProfile(dto.country) : null;
     const updated = await this.prisma.business.update({
       where: { id },
       data: {
         ...dto,
+        ...(profile && !dto.currency ? { currency: profile.currency } : {}),
+        ...(profile && !dto.timezone ? { timezone: profile.timezone } : {}),
         ...(dto.currency ? { currency: dto.currency.toUpperCase() } : {}),
       },
     });
+    // Switching a tenant to RESTAURANT or re-saving one that already is must
+    // leave it with the feature rows shared code checks.
+    const capabilities = defaultCapabilityRows(updated.type);
+    if (capabilities.length) {
+      await this.prisma.businessCapability.createMany({
+        data: capabilities.map((c) => ({ businessId: updated.id, ...c })),
+        skipDuplicates: true,
+      });
+    }
     await this.audit.record(actor, 'business.update', {
       businessId: id,
       details: {

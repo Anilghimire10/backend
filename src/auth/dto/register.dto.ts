@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { BusinessType, SalesModel } from '@prisma/client';
+import { BusinessType, CountryCode, SalesModel } from '@prisma/client';
 import {
   IsEmail,
   IsEnum,
@@ -22,6 +22,13 @@ export class RegisterDto {
   @IsOptional()
   @IsEnum(BusinessType)
   businessType?: BusinessType;
+
+  @ApiProperty({
+    enum: CountryCode,
+    description: 'Pilot country. Required: one country and currency per business.',
+  })
+  @IsEnum(CountryCode)
+  country: CountryCode;
 
   @ApiPropertyOptional({ enum: SalesModel, default: SalesModel.RETAIL })
   @IsOptional()

@@ -16,6 +16,12 @@ export interface JwtPayload {
   businessId: string;
   /** User.tokenVersion at mint time. Stale values are rejected below. */
   tv?: number;
+  /**
+   * Non-access token minted while choosing which business to enter. It is
+   * signed with the same key, so it is rejected here before any principal is
+   * loaded; only AuthService.selectBusiness accepts it.
+   */
+  purpose?: 'business-selection';
   /** A platform admin viewing as this user (read-only). See issueImpersonationToken. */
   imp?: { adminId: string; email: string };
   exp?: number;
@@ -38,6 +44,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
   /** Whatever this returns becomes req.user (typed as AuthUser). */
   async validate(payload: JwtPayload): Promise<AuthUser> {
+    if (payload.purpose) {
+      throw new UnauthorizedException('Invalid access token');
+    }
     const principal = await this.principal(payload);
     if (!payload.imp) return principal;
 
@@ -66,22 +75,20 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     // entry holds. A mismatch is NOT grounds to reject -- the entry may simply
     // be stale, which is exactly what a freshly-minted token looks like right
     // after a password change. Fall through and let the database decide.
-    const cached = this.cache.get(payload.sub);
+    const cached = this.cache.get(payload.sub, payload.businessId);
     if (cached && (payload.tv ?? 0) === cached.tokenVersion) {
       return cached.user;
     }
 
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      include: {
-        business: {
-          select: {
-            isSuspended: true,
-            suspendedReason: true,
-            isSubscribed: true,
-            subscribedTo: true,
-          },
-        },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        storeId: true,
+        isActive: true,
+        tokenVersion: true,
       },
     });
     if (!user || !user.isActive) {
@@ -95,20 +102,51 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         'Your password was changed. Please sign in again.',
       );
     }
-    if (user.business.isSuspended) {
-      throw new UnauthorizedException(suspendedMessage(user.business.suspendedReason));
+
+    // The token names the business it was minted for. Access comes from the
+    // membership for that business, not from the legacy User fields; this is
+    // what makes switching businesses and per-business roles safe.
+    const membership = await this.prisma.businessMember.findUnique({
+      where: {
+        businessId_userId: {
+          businessId: payload.businessId,
+          userId: user.id,
+        },
+      },
+      include: {
+        business: {
+          select: {
+            isSuspended: true,
+            suspendedReason: true,
+            isSubscribed: true,
+            subscribedTo: true,
+          },
+        },
+        store: { select: { id: true } },
+      },
+    });
+    if (!membership || !membership.isActive) {
+      throw new UnauthorizedException('You no longer have access to this business');
     }
-    if (!isSubscriptionActive(user.business)) {
-      throw new SubscriptionInactiveException(user.business);
+    if (membership.business.isSuspended) {
+      throw new UnauthorizedException(
+        suspendedMessage(membership.business.suspendedReason),
+      );
     }
+    if (!isSubscriptionActive(membership.business)) {
+      throw new SubscriptionInactiveException(membership.business);
+    }
+
     const principal: AuthUser = {
       userId: user.id,
-      businessId: user.businessId,
-      storeId: user.storeId,
-      role: user.role,
+      businessId: membership.businessId,
+      // Prefer the membership's store pin over the legacy default so store
+      // scoping follows the business being worked in.
+      storeId: membership.storeId ?? user.storeId,
+      role: membership.role,
       email: user.email,
     };
-    this.cache.set(payload.sub, principal, user.tokenVersion);
+    this.cache.set(payload.sub, payload.businessId, principal, user.tokenVersion);
     return principal;
   }
 }

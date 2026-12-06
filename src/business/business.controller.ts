@@ -1,6 +1,16 @@
-import { Body, Controller, ForbiddenException, Get, Patch, Res } from "@nestjs/common";
-import { ApiBearerAuth, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
-import { SalesModel } from "@prisma/client";
+import { Body, Controller, ForbiddenException, Get, Patch, Post, Res } from "@nestjs/common";
+import {
+  ApiBearerAuth,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiTags,
+} from "@nestjs/swagger";
+import {
+  BusinessCapabilityKey,
+  BusinessType,
+  CountryCode,
+  SalesModel,
+} from "@prisma/client";
 import type { Response } from "express";
 import { once } from "node:events";
 import {
@@ -14,32 +24,13 @@ import {
   MaxLength,
   MinLength,
   Validate,
-  ValidatorConstraint,
-  type ValidatorConstraintInterface,
 } from "class-validator";
-import { isValidTimezone } from "../common/timezone";
+import { IsIanaTimezone } from "../common/validators/is-iana-timezone";
 import { UserRole } from "@prisma/client";
 import { BusinessService } from "./business.service";
 import { Roles } from "../common/decorators/roles.decorator";
 import { CurrentUser } from "../common/decorators/current-user.decorator";
 import { AuthUser } from "../common/types/auth-user";
-
-/**
- * An IANA zone name the runtime actually knows.
- *
- * Validated against `Intl` rather than a hand-kept list, so it accepts every
- * zone the reports can then cut days on and nothing else. A typo stored here
- * would otherwise sit in the column until it threw from inside a report.
- */
-@ValidatorConstraint({ name: "isIanaTimezone", async: false })
-export class IsIanaTimezone implements ValidatorConstraintInterface {
-  validate(value: unknown) {
-    return typeof value === "string" && isValidTimezone(value);
-  }
-  defaultMessage() {
-    return "timezone must be an IANA zone name, e.g. Asia/Kathmandu";
-  }
-}
 
 export class UpdateBusinessDto {
   @ApiPropertyOptional()
@@ -52,6 +43,11 @@ export class UpdateBusinessDto {
   // NOTE: `type` (the vertical) is deliberately NOT editable here. It is locked
   // after signup and can only be changed by a platform super-admin.
 
+  @ApiPropertyOptional({ enum: CountryCode })
+  @IsOptional()
+  @IsEnum(CountryCode)
+  country?: CountryCode;
+
   @ApiPropertyOptional({ enum: SalesModel })
   @IsOptional()
   @IsEnum(SalesModel)
@@ -62,6 +58,18 @@ export class UpdateBusinessDto {
   @IsString()
   @Length(3, 3)
   currency?: string;
+
+  @ApiPropertyOptional({ description: "Default receipt header" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  receiptHeader?: string;
+
+  @ApiPropertyOptional({ description: "Default receipt footer" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  receiptFooter?: string;
 
   @ApiPropertyOptional({
     description:
@@ -119,17 +127,94 @@ export class UpdateBusinessDto {
   shiftVarianceNoteOver?: number | null;
 }
 
+/** Owner-only: open another business (tenant) with its first store. */
+export class CreateBusinessDto {
+  @IsString()
+  @MinLength(2)
+  @MaxLength(200)
+  name!: string;
+
+  @ApiProperty({ enum: CountryCode })
+  @IsEnum(CountryCode)
+  country!: CountryCode;
+
+  @ApiPropertyOptional({ enum: BusinessType })
+  @IsOptional()
+  @IsEnum(BusinessType)
+  type?: BusinessType;
+
+  @ApiPropertyOptional({ description: "3-letter currency code; defaults from country" })
+  @IsOptional()
+  @IsString()
+  @Length(3, 3)
+  currency?: string;
+
+  @ApiPropertyOptional({
+    description: "IANA zone name; defaults from country",
+    example: "Asia/Kathmandu",
+  })
+  @IsOptional()
+  @IsString()
+  @Validate(IsIanaTimezone)
+  timezone?: string;
+
+  @ApiPropertyOptional({ description: "Name of the first store" })
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(120)
+  storeName?: string;
+}
+
+export class UpdateCapabilityDto {
+  @ApiProperty({ enum: BusinessCapabilityKey })
+  @IsEnum(BusinessCapabilityKey)
+  key!: BusinessCapabilityKey;
+
+  @ApiProperty()
+  @IsBoolean()
+  enabled!: boolean;
+}
+
 @ApiTags("business")
 @ApiBearerAuth()
 @Controller("business")
 export class BusinessController {
   constructor(private readonly business: BusinessService) {}
 
+  /**
+   * Owner-only: create another business and its initial store, with the caller
+   * as OWNER. The current token stays scoped to the existing business until
+   * the client switches (POST /auth/switch-business).
+   */
+  @Roles(UserRole.OWNER)
+  @Post()
+  create(@CurrentUser() u: AuthUser, @Body() dto: CreateBusinessDto) {
+    return this.business.createForOwner(u.userId, dto);
+  }
+
   /** The current tenant's business profile. */
   @Roles(UserRole.OWNER, UserRole.MANAGER)
   @Get()
   get(@CurrentUser() u: AuthUser) {
     return this.business.get(u.businessId);
+  }
+
+  /** Feature switches for this business (restaurant navigation and gates). */
+  @Roles(UserRole.OWNER, UserRole.MANAGER)
+  @Get("capabilities")
+  capabilities(@CurrentUser() u: AuthUser) {
+    return this.business.listCapabilities(u.businessId);
+  }
+
+  /** Owner-only: turn one feature on or off for this business. */
+  @Roles(UserRole.OWNER)
+  @Patch("capabilities")
+  updateCapability(
+    @CurrentUser() u: AuthUser,
+    @Body() dto: UpdateCapabilityDto,
+  ) {
+    return this.business.updateCapability(u.businessId, dto);
   }
 
   @Roles(UserRole.OWNER, UserRole.MANAGER)

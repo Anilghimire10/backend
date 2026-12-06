@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   BusinessType,
+  CountryCode,
   PlatformRole,
   SalesModel,
   SubscriptionPaymentMethod,
@@ -24,8 +25,10 @@ import {
   MaxLength,
   Min,
   MinLength,
+  Validate,
   ValidateIf,
 } from 'class-validator';
+import { IsIanaTimezone } from '../../common/validators/is-iana-timezone';
 import { PaginationDto } from '../../common/dto/pagination.dto';
 
 // ---- Admin auth & accounts ----
@@ -211,12 +214,19 @@ export class CreateBusinessDto {
   @IsEnum(BusinessType)
   type?: BusinessType;
 
+  @ApiProperty({
+    enum: CountryCode,
+    description: 'Pilot country. Required: one country and currency per business.',
+  })
+  @IsEnum(CountryCode)
+  country: CountryCode;
+
   @ApiPropertyOptional({ enum: SalesModel })
   @IsOptional()
   @IsEnum(SalesModel)
   salesModel?: SalesModel;
 
-  @ApiPropertyOptional({ description: '3-letter currency code', default: 'USD' })
+  @ApiPropertyOptional({ description: '3-letter currency code; defaults from country' })
   @IsOptional()
   @IsString()
   @Length(3, 3)
@@ -263,6 +273,11 @@ export class UpdateBusinessDto {
   @IsEnum(BusinessType)
   type?: BusinessType;
 
+  @ApiPropertyOptional({ enum: CountryCode })
+  @IsOptional()
+  @IsEnum(CountryCode)
+  country?: CountryCode;
+
   @ApiPropertyOptional({ enum: SalesModel })
   @IsOptional()
   @IsEnum(SalesModel)
@@ -273,6 +288,24 @@ export class UpdateBusinessDto {
   @IsString()
   @Length(3, 3)
   currency?: string;
+
+  @ApiPropertyOptional({ description: 'IANA timezone, e.g. Asia/Kathmandu' })
+  @IsOptional()
+  @IsString()
+  @Validate(IsIanaTimezone)
+  timezone?: string;
+
+  @ApiPropertyOptional({ description: 'Default receipt header' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  receiptHeader?: string;
+
+  @ApiPropertyOptional({ description: 'Default receipt footer' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  receiptFooter?: string;
 
   @ApiPropertyOptional({ description: 'PAN/VAT registration number' })
   @IsOptional()

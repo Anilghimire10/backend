@@ -34,7 +34,7 @@ export class AuditInterceptor implements NestInterceptor {
       user?: AuthUser;
       path?: string;
       url?: string;
-      params?: { id?: string };
+      params?: Record<string, string | undefined>;
       ip?: string;
     }>();
     const method = req.method;
@@ -57,12 +57,13 @@ export class AuditInterceptor implements NestInterceptor {
     // segment: /sales/hold is "sales.hold", not "sales.create" -- parking a
     // cart logged as a sale made the activity feed claim sales that never
     // happened.
-    const actionSegment =
-      segments.length > 2
-        ? segments[2]
-        : segments.length === 2 && !req.params?.id
-          ? segments[1]
-          : null;
+    // The last segment names the action unless it is itself a path parameter
+    // (e.g. /sales/:id). This also handles nested routes such as
+    // /dining/sessions/:id/checkout, where the old "third segment" rule logged
+    // the session id as the action.
+    const last = segments[segments.length - 1] ?? '';
+    const isPathParam = Object.values(req.params ?? {}).includes(last);
+    const actionSegment = segments.length >= 2 && !isPathParam ? last : null;
     const action = `${entity}.${actionSegment ?? verb}`;
 
     return next.handle().pipe(

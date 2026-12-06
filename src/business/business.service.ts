@@ -1,10 +1,115 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { BusinessType, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { UpdateBusinessDto } from './business.controller';
+import { AuditService } from '../audit/audit.service';
+import { SettingsService } from '../settings/settings.service';
+import { trialEndsAt } from '../common/subscription';
+import { TX_OPTS } from '../common/prisma-tx';
+import {
+  countryProfile,
+  defaultCapabilityRows,
+} from '../common/business-profile';
+import {
+  CreateBusinessDto,
+  UpdateBusinessDto,
+  UpdateCapabilityDto,
+} from './business.controller';
 
 @Injectable()
 export class BusinessService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private audit: AuditService,
+    private settings: SettingsService,
+  ) {}
+
+  /**
+   * Open another business for an existing owner. Creates the tenant, its
+   * first store and the caller's OWNER membership in one transaction, so the
+   * business can never exist without someone able to enter it. The new tenant
+   * starts on the same trial as a fresh signup.
+   */
+  async createForOwner(userId: string, dto: CreateBusinessDto) {
+    const owner = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, isActive: true },
+    });
+    if (!owner?.isActive) throw new NotFoundException('User not found');
+
+    if (!dto.country) {
+      throw new BadRequestException('Choose a country (Nepal or Japan)');
+    }
+    const profile = countryProfile(dto.country);
+    const trialDays = await this.settings.trialDays();
+    const result = await this.prisma.$transaction(async (tx) => {
+      const business = await tx.business.create({
+        data: {
+          name: dto.name,
+          type: dto.type ?? BusinessType.OTHER,
+          country: dto.country,
+          timezone: dto.timezone ?? profile.timezone,
+          currency: (dto.currency ?? profile.currency).toUpperCase(),
+          subscribedTo: trialEndsAt(trialDays),
+        },
+      });
+      const capabilities = defaultCapabilityRows(business.type);
+      if (capabilities.length) {
+        await tx.businessCapability.createMany({
+          data: capabilities.map((c) => ({ businessId: business.id, ...c })),
+        });
+      }
+      const store = await tx.store.create({
+        data: {
+          businessId: business.id,
+          name: dto.storeName ?? 'Main Store',
+        },
+      });
+      const membership = await tx.businessMember.create({
+        data: {
+          businessId: business.id,
+          userId: owner.id,
+          role: UserRole.OWNER,
+          storeId: store.id,
+        },
+      });
+      return { business, store, membership };
+    }, TX_OPTS);
+
+    void this.audit.record({
+      businessId: result.business.id,
+      userId: owner.id,
+      userName: owner.name,
+      action: 'business.create',
+      entity: 'business',
+      entityId: result.business.id,
+      summary: `Created business ${result.business.name}`,
+    });
+    return result;
+  }
+
+  /** All capability rows for a business, with disabled ones included. */
+  listCapabilities(businessId: string) {
+    return this.prisma.businessCapability.findMany({
+      where: { businessId },
+      orderBy: { key: 'asc' },
+    });
+  }
+
+  /** Turn one capability on or off. Upsert so an older tenant gains the row. */
+  async updateCapability(businessId: string, dto: UpdateCapabilityDto) {
+    await this.get(businessId);
+    return this.prisma.businessCapability.upsert({
+      where: {
+        businessId_key: { businessId, key: dto.key },
+      },
+      update: { enabled: dto.enabled },
+      create: { businessId, key: dto.key, enabled: dto.enabled },
+    });
+  }
 
   async get(businessId: string) {
     const business = await this.prisma.business.findUnique({
@@ -16,10 +121,16 @@ export class BusinessService {
 
   async update(businessId: string, dto: UpdateBusinessDto) {
     await this.get(businessId);
+    // Moving to another country re-defaults the currency and timezone the
+    // same way onboarding does, unless this request sets them explicitly.
+    // Otherwise a business could end up in Japan still charging USD.
+    const profile = dto.country ? countryProfile(dto.country) : null;
     return this.prisma.business.update({
       where: { id: businessId },
       data: {
         ...dto,
+        ...(profile && !dto.currency ? { currency: profile.currency } : {}),
+        ...(profile && !dto.timezone ? { timezone: profile.timezone } : {}),
         ...(dto.currency ? { currency: dto.currency.toUpperCase() } : {}),
       },
     });

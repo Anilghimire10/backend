@@ -24,18 +24,28 @@ export class PrincipalCache {
     { expiresAt: number; user: AuthUser; tokenVersion: number }
   >();
 
-  get(userId: string) {
-    const entry = this.entries.get(userId);
+  /**
+   * Cache entries are keyed by user AND business: the same user can hold a
+   * token for each of their businesses at once, and each principal carries a
+   * different role/store. Keying on the user alone would hand a request for
+   * one business the principal cached for another.
+   */
+  private key(userId: string, businessId: string) {
+    return `${userId}:${businessId}`;
+  }
+
+  get(userId: string, businessId: string) {
+    const entry = this.entries.get(this.key(userId, businessId));
     if (!entry) return null;
     if (entry.expiresAt <= Date.now()) {
-      this.entries.delete(userId);
+      this.entries.delete(this.key(userId, businessId));
       return null;
     }
     return entry;
   }
 
-  set(userId: string, user: AuthUser, tokenVersion: number) {
-    this.entries.set(userId, {
+  set(userId: string, businessId: string, user: AuthUser, tokenVersion: number) {
+    this.entries.set(this.key(userId, businessId), {
       expiresAt: Date.now() + this.ttlMs,
       user,
       tokenVersion,
@@ -50,8 +60,15 @@ export class PrincipalCache {
     }
   }
 
-  /** Drop a user's entry — called whenever their sessions are invalidated. */
+  /**
+   * Drop every entry for a user — called whenever their sessions are
+   * invalidated. All of their business-scoped principals must go, not just the
+   * currently active one.
+   */
   evict(userId: string) {
-    this.entries.delete(userId);
+    const prefix = `${userId}:`;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix)) this.entries.delete(key);
+    }
   }
 }

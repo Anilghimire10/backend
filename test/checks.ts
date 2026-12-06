@@ -9,7 +9,19 @@
 import assert from 'assert';
 import { createHash } from 'crypto';
 import { JwtService } from '@nestjs/jwt';
-import { PaymentMethod, PlatformRole, Prisma, SaleStatus, UserRole } from '@prisma/client';
+import {
+  BusinessCapabilityKey,
+  BusinessType,
+  CountryCode,
+  DiningOrderItemStatus,
+  KitchenTicketStatus,
+  PaymentMethod,
+  PlatformRole,
+  PrinterConnection,
+  Prisma,
+  SaleStatus,
+  UserRole,
+} from '@prisma/client';
 import { ShiftsService } from '../src/shifts/shifts.service';
 import { SalesService } from '../src/sales/sales.service';
 import { CustomersService } from '../src/customers/customers.service';
@@ -77,6 +89,28 @@ import { PlatformAuthService } from '../src/platform/platform-auth.service';
 import { BusinessController } from '../src/business/business.controller';
 import { BusinessService } from '../src/business/business.service';
 import { SubscriptionRemindersService } from '../src/platform/subscription-reminders.service';
+import {
+  countryProfile,
+  defaultCapabilitiesFor,
+  resolveStoreSettings,
+} from '../src/common/business-profile';
+import { isWithinSchedule, zonedClock } from '../src/menu/menu.service';
+import {
+  allocateSplit,
+  DiningService,
+  equalSplitPayments,
+  sessionTotals,
+} from '../src/dining/dining.service';
+import { canTransitionTicket } from '../src/kitchen/kitchen.service';
+import { RecipesService } from '../src/recipes/recipes.service';
+import { printerConfigProblem } from '../src/printers/printers.service';
+import {
+  currencyMinorUnits,
+  formatDate,
+  formatMoney,
+  formatNumber,
+} from '../src/common/format';
+import { normalizeLocale, t } from '../src/common/i18n';
 
 const stub = <T>(impl: unknown) => impl as T;
 const user: AuthUser = {
@@ -905,6 +939,7 @@ function returnHarness(opts: {
         return input;
       },
     }),
+    stub<RecipesService>({ recipeMapForProducts: async () => new Map() }),
   );
   const toItems = (lines: [string, number][]) =>
     lines.map(([saleItemId, quantity]) => ({ saleItemId, quantity }));
@@ -1342,6 +1377,7 @@ async function aPartPaymentKeepsItsTender() {
       stub<MailService>({}),
       stub<ShiftsService>({ resolveShiftId: async () => 'sh1' }),
       stub<PaymentsService>({ record: async (input: any) => payments.push(input) }),
+      stub<RecipesService>({ recipeMapForProducts: async () => new Map() }),
     );
     await service.create(user, {
       items: [{ productId: 'p1', quantity: 1 }],
@@ -1516,6 +1552,7 @@ async function aStaleReadCannotOverReturnALine() {
     stub<MailService>({}),
     stub<ShiftsService>({ resolveShiftId: async () => null }),
     stub<PaymentsService>({ record: async () => undefined }),
+    stub<RecipesService>({ recipeMapForProducts: async () => new Map() }),
   );
 
   await assert.rejects(
@@ -1669,6 +1706,33 @@ async function verifyEmailAlwaysRequiresTheCode() {
           return { count: 0 };
         },
       },
+      businessMember: {
+        // The verified account has one active membership, so sign-in resumes it.
+        findMany: async () =>
+          user
+            ? [
+                {
+                  id: 'm1',
+                  businessId: 'b1',
+                  userId: user.id,
+                  role: 'OWNER',
+                  storeId: null,
+                  isActive: true,
+                  business: {
+                    id: 'b1',
+                    name: 'Shop',
+                    type: 'RETAIL',
+                    currency: 'USD',
+                    timezone: 'Asia/Kathmandu',
+                    isSuspended: false,
+                    suspendedReason: null,
+                    isSubscribed: true,
+                    subscribedTo: null,
+                  },
+                },
+              ]
+            : [],
+      },
     });
     const service = new AuthService(
       prisma,
@@ -1688,6 +1752,7 @@ async function verifyEmailAlwaysRequiresTheCode() {
   // the account is actually flipped to verified.
   const good = makeService({ id: 'u1', emailVerified: false }, hashOf('123456'));
   const result = await good.service.verifyEmail('owner@example.com', '123456');
+  assert.ok('accessToken' in result, 'the right code still signs in');
   assert.strictEqual(result.accessToken, TOKEN, 'the right code still signs in');
   assert.ok(good.verified(), 'the account is marked verified');
 
@@ -1766,6 +1831,18 @@ async function principalCacheCannotResurrectARetiredToken() {
         return dbUser;
       },
     },
+    businessMember: {
+      // The principal's role and store now come from this membership.
+      findUnique: async () => ({
+        id: 'm1',
+        businessId: 'b1',
+        userId: 'u1',
+        role: dbUser.role,
+        storeId: dbUser.storeId,
+        isActive: true,
+        business: { isSuspended: false, isSubscribed: true, subscribedTo: null },
+      }),
+    },
   });
   const config = stub<ConfigService>({ getOrThrow: () => 'x'.repeat(48) });
   const strategy = new JwtStrategy(config, prisma, cache);
@@ -1793,7 +1870,7 @@ async function principalCacheCannotResurrectARetiredToken() {
 
   // Even with a stale entry left behind, a newer token must not be rejected
   // on the strength of it -- the mismatch has to fall through to the database.
-  cache.set('u1', principal, 1);
+  cache.set('u1', 'b1', principal, 1);
   const stillOk = await strategy.validate({ sub: 'u1', businessId: 'b1', tv: 2 });
   assert.strictEqual(
     stillOk.email,
@@ -2119,21 +2196,27 @@ async function anAdminPasswordResetEndsTheirSessions() {
   const target = { id: 'u2', role: UserRole.CASHIER, businessId: 'b1', isActive: true };
   let written: any = null;
 
-  const makeService = () =>
-    new UsersService(
-      stub<PrismaService>({
-        user: {
-          findFirst: async () => target,
-          findUnique: async () => null,
-          update: async (args: any) => {
-            written = args.data;
-            return { id: target.id };
-          },
+  const makeService = () => {
+    const prisma = stub<PrismaService>({
+      user: {
+        findFirst: async () => target,
+        findUnique: async () => null,
+        update: async (args: any) => {
+          written = args.data;
+          return { id: target.id };
         },
-        store: { findFirst: async () => ({ id: 's1' }) },
-      }),
+      },
+      store: { findFirst: async () => ({ id: 's1' }) },
+      businessMember: { updateMany: async () => ({ count: 1 }) },
+    });
+    // The real service edits the user and its membership in one transaction;
+    // the stub runs the callback against itself.
+    (prisma as any).$transaction = async (fn: any) => fn(prisma);
+    return new UsersService(
+      prisma,
       stub<PrincipalCache>({ evict: (id: string) => evicted.push(id) }),
     );
+  };
 
   // An owner resetting someone else's password.
   await makeService().update('b1', 'u2', { password: 'newpassword1' }, UserRole.OWNER, 'u1');
@@ -3035,6 +3118,7 @@ async function inclusivePricesContainTheirTax() {
       stub<MailService>({}),
       stub<ShiftsService>({}),
       stub<PaymentsService>({}),
+      stub<RecipesService>({ recipeMapForProducts: async () => new Map() }),
     );
     await service.hold(user, {
       items: [
@@ -3184,7 +3268,543 @@ async function staffSeeOnlyTheirOwnTickets() {
   assert.deepStrictEqual(wheres[1], { businessId: 'b1' }, 'an owner sees the whole business');
 }
 
+/** Country defaults, restaurant capabilities, and branch inheritance. */
+function restaurantCountryAndBranchSettings() {
+  const np = countryProfile(CountryCode.NP);
+  const jp = countryProfile(CountryCode.JP);
+  assert.strictEqual(np.currency, 'NPR', 'Nepal defaults to NPR');
+  assert.strictEqual(np.timezone, 'Asia/Kathmandu', 'Nepal uses Kathmandu time');
+  assert.strictEqual(jp.currency, 'JPY', 'Japan defaults to JPY');
+  assert.strictEqual(jp.timezone, 'Asia/Tokyo', 'Japan uses Tokyo time');
+  assert.strictEqual(jp.locale, 'ja-JP', 'Japan defaults to Japanese');
+
+  assert.deepStrictEqual(
+    defaultCapabilitiesFor(BusinessType.RETAIL),
+    [],
+    'a retail business starts with no restaurant capabilities',
+  );
+  const restaurantCaps = defaultCapabilitiesFor(BusinessType.RESTAURANT);
+  for (const key of [
+    BusinessCapabilityKey.DIGITAL_MENU,
+    BusinessCapabilityKey.TABLE_SERVICE,
+    BusinessCapabilityKey.KITCHEN_DISPLAY,
+    BusinessCapabilityKey.RECIPE_STOCK,
+    BusinessCapabilityKey.SPLIT_BILLS,
+  ]) {
+    assert.ok(restaurantCaps.includes(key), `restaurant starts with ${key}`);
+  }
+
+  const business = {
+    country: CountryCode.JP,
+    currency: 'JPY',
+    timezone: 'Asia/Tokyo',
+    taxEnabled: true,
+    taxInclusive: false,
+    showTaxIdOnBill: true,
+    receiptHeader: 'HQ header',
+    receiptFooter: 'HQ footer',
+  };
+  const inherited = resolveStoreSettings(business, null);
+  assert.strictEqual(inherited.currency, 'JPY', 'a branch inherits currency');
+  assert.strictEqual(inherited.timezone, 'Asia/Tokyo', 'a branch inherits timezone');
+  assert.strictEqual(inherited.taxInclusive, false, 'a branch inherits tax mode');
+  assert.strictEqual(inherited.receiptHeader, 'HQ header', 'a branch inherits receipt header');
+
+  const overridden = resolveStoreSettings(business, {
+    currency: 'USD',
+    timezone: 'Asia/Kathmandu',
+    taxInclusive: true,
+    receiptHeader: null,
+  });
+  assert.strictEqual(overridden.currency, 'USD', 'a branch currency override wins');
+  assert.strictEqual(overridden.timezone, 'Asia/Kathmandu', 'a branch timezone override wins');
+  assert.strictEqual(overridden.taxInclusive, true, 'a branch tax override wins');
+  assert.strictEqual(
+    overridden.receiptHeader,
+    'HQ header',
+    'null means inherit, not clear',
+  );
+  assert.strictEqual(
+    resolveStoreSettings(business, { receiptHeader: '' }).receiptHeader,
+    '',
+    'an empty string is a deliberate override',
+  );
+}
+
+/** Menu serving windows are evaluated on the store's clock, not the server's. */
+function menuServingWindows() {
+  // 06:00 UTC is 11:45 in Kathmandu (UTC+5:45), a Wednesday.
+  const kathmanduMorning = new Date('2026-12-02T06:00:00Z');
+  const clock = zonedClock('Asia/Kathmandu', kathmanduMorning);
+  assert.strictEqual(clock.day, 3, 'Wednesday in Kathmandu');
+  assert.strictEqual(clock.minute, 11 * 60 + 45, '11:45 local');
+
+  const lunch = {
+    availableFrom: '11:00',
+    availableTo: '22:00',
+    daysOfWeek: [] as number[],
+  };
+  assert.ok(
+    isWithinSchedule(lunch, 'Asia/Kathmandu', kathmanduMorning),
+    'lunch is open at 11:45',
+  );
+  assert.ok(
+    !isWithinSchedule(lunch, 'Asia/Kathmandu', new Date('2026-12-02T04:15:00Z')),
+    'lunch is closed at 10:00 local',
+  );
+
+  const lateNight = {
+    availableFrom: '22:00',
+    availableTo: '02:00',
+    daysOfWeek: [] as number[],
+  };
+  assert.ok(
+    isWithinSchedule(lateNight, 'Asia/Kathmandu', new Date('2026-12-02T18:00:00Z')),
+    'a window past midnight is open at 23:45 local',
+  );
+  assert.ok(
+    !isWithinSchedule(lateNight, 'Asia/Kathmandu', new Date('2026-12-02T06:00:00Z')),
+    'a window past midnight is closed at lunch',
+  );
+
+  assert.ok(
+    isWithinSchedule(
+      { ...lunch, daysOfWeek: [3] },
+      'Asia/Kathmandu',
+      kathmanduMorning,
+    ),
+    'Wednesday is selected',
+  );
+  assert.ok(
+    !isWithinSchedule(
+      { ...lunch, daysOfWeek: [4] },
+      'Asia/Kathmandu',
+      kathmanduMorning,
+    ),
+    'Thursday is not',
+  );
+}
+
+/** KDS transitions and check totals never count voided or already-paid items. */
+function kitchenTicketsAndCheckTotals() {
+  assert.ok(
+    canTransitionTicket(
+      KitchenTicketStatus.NEW,
+      KitchenTicketStatus.ACCEPTED,
+    ),
+    'new may be accepted',
+  );
+  assert.ok(
+    !canTransitionTicket(
+      KitchenTicketStatus.NEW,
+      KitchenTicketStatus.READY,
+    ),
+    'new may not jump straight to ready',
+  );
+  assert.ok(
+    canTransitionTicket(
+      KitchenTicketStatus.PREPARING,
+      KitchenTicketStatus.READY,
+    ),
+    'preparing may be ready',
+  );
+  assert.ok(
+    !canTransitionTicket(
+      KitchenTicketStatus.SERVED,
+      KitchenTicketStatus.VOIDED,
+    ),
+    'a served ticket is final',
+  );
+
+  const totals = sessionTotals([
+    {
+      status: DiningOrderItemStatus.ORDERED,
+      lineTotal: 113,
+      taxAmount: 13,
+      saleId: null,
+    },
+    // Inclusive-pricing line: the tax is already inside lineTotal.
+    {
+      status: DiningOrderItemStatus.SERVED,
+      lineTotal: 80,
+      taxAmount: 8,
+      saleId: null,
+    },
+    // Voided and already-paid lines never re-enter the balance.
+    { status: DiningOrderItemStatus.VOIDED, lineTotal: 50, taxAmount: 5 },
+    {
+      status: DiningOrderItemStatus.SERVED,
+      lineTotal: 40,
+      taxAmount: 4,
+      saleId: 'sale-1',
+    },
+  ]);
+  assert.deepStrictEqual(
+    totals,
+    { subtotal: 172, tax: 21, total: 193, itemCount: 2 },
+    'check totals include live lines exactly once',
+  );
+}
+
+function splitBillsAndLocaleFormatting() {
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+
+  // Every split must add back to exactly the check total.
+  const thirds = allocateSplit(10, [1, 1, 1]);
+  assert.deepStrictEqual(
+    thirds,
+    [3.33, 3.33, 3.34],
+    'proportional split assigns the remainder to the last payer',
+  );
+  assert.strictEqual(
+    round2(thirds.reduce((sum, n) => sum + n, 0)),
+    10,
+    'split parts add back to the whole amount',
+  );
+  assert.strictEqual(
+    round2(allocateSplit(0.05, [1, 1, 1]).reduce((sum, n) => sum + n, 0)),
+    0.05,
+    'small amounts still allocate every cent',
+  );
+
+  const equal = equalSplitPayments(10, 3, PaymentMethod.CASH);
+  assert.deepStrictEqual(equal.map((p) => p.amount), [3.34, 3.33, 3.33]);
+  assert.strictEqual(
+    round2(equal.reduce((sum, p) => sum + p.amount, 0)),
+    10,
+    'equal tender rows cover the sale exactly',
+  );
+
+  // Japan has no minor unit: a 100-yen check split three ways must not ask
+  // for 33.33 yen.
+  const yen = equalSplitPayments(
+    100,
+    3,
+    PaymentMethod.CASH,
+    currencyMinorUnits('JPY'),
+  );
+  assert.ok(
+    yen.every((p) => Number.isInteger(p.amount)),
+    'JPY split stays on whole yen',
+  );
+  assert.strictEqual(
+    yen.reduce((sum, p) => sum + p.amount, 0),
+    100,
+    'JPY split still covers the check',
+  );
+  assert.strictEqual(currencyMinorUnits('JPY'), 0);
+  assert.strictEqual(currencyMinorUnits('USD'), 2);
+  assert.strictEqual(currencyMinorUnits('KWD'), 3);
+
+  assert.ok(
+    formatMoney(1234.5, { locale: 'en-US', currency: 'USD' }).includes(
+      '1,234.50',
+    ),
+    'money uses the selected locale and currency',
+  );
+  const jpy = formatMoney(1200, { locale: 'ja-JP', currency: 'JPY' });
+  assert.ok(jpy.includes('1,200'), 'JPY is grouped for Japanese readers');
+  assert.ok(!jpy.includes('.'), 'JPY renders without a minor unit');
+  assert.ok(
+    formatNumber(1234.5, { locale: 'en-US' }).includes('1,234.5'),
+    'quantities use locale grouping',
+  );
+  assert.ok(
+    formatDate('2026-01-02T03:04:00Z', {
+      locale: 'en-US',
+      timezone: 'Asia/Tokyo',
+    }).includes('2026'),
+    'dates are formatted in the store timezone',
+  );
+
+  assert.strictEqual(normalizeLocale('ja-JP'), 'ja');
+  assert.strictEqual(normalizeLocale('en-NP'), 'en');
+  assert.strictEqual(t('ja-JP', 'receipt.total'), '合計');
+  assert.strictEqual(t('en', 'receipt.total'), 'Total');
+  assert.strictEqual(
+    t('fr', 'receipt.total'),
+    'Total',
+    'an unsupported language falls back to English',
+  );
+}
+
+async function diningCheckoutSplitsLinesAndCloses() {
+  const orderItem = (
+    id: string,
+    unitPrice: number,
+    quantity = 1,
+  ) => ({
+    id,
+    productId: `p-${id}`,
+    name: `Dish ${id}`,
+    quantity,
+    unitPrice,
+    lineTotal: unitPrice * quantity,
+    taxRate: 0,
+    taxAmount: 0,
+    modifiers: null,
+    note: null,
+    seat: null,
+    status: DiningOrderItemStatus.SERVED,
+    saleId: null,
+  });
+
+  const makeHarness = (items: any[]) => {
+    const session = {
+      id: 'd1',
+      businessId: 'b1',
+      storeId: 's1',
+      code: 'D-1',
+      tableId: 't1',
+      status: 'OPEN',
+    };
+    const created: { dto: any; sale: any }[] = [];
+    const paidIds: string[] = [];
+    const state = { closed: false, tableCleaned: false };
+    let seq = 0;
+
+    const tx: any = {
+      $queryRaw: async () => [],
+      diningSession: {
+        findFirst: async () => session,
+        update: async ({ data }: any) => {
+          state.closed = data.status === 'CLOSED';
+          return { ...session, ...data };
+        },
+      },
+      diningOrderItem: {
+        findMany: async () => items,
+        count: async () => 0,
+        updateMany: async ({ where }: any) => {
+          paidIds.push(...where.id.in);
+          return { count: where.id.in.length };
+        },
+      },
+      restaurantTable: {
+        update: async ({ data }: any) => {
+          state.tableCleaned = data.status === 'CLEANING';
+          return {};
+        },
+      },
+    };
+
+    const prisma = stub<PrismaService>({
+      $transaction: async (fn: any) => fn(tx),
+      diningSession: { findFirst: async () => session },
+    });
+
+    const sales = stub<SalesService>({
+      runWithReceiptRetry: async (run: () => Promise<any>) => run(),
+      priceMenuLines: async (
+        _user: AuthUser,
+        _storeId: string,
+        lines: any[],
+        discount = 0,
+      ) => {
+        const subtotal =
+          Math.round(
+            lines.reduce(
+              (sum: number, line: any) =>
+                sum + Number(line.unitPrice ?? 0) * Number(line.quantity),
+              0,
+            ) * 100,
+          ) / 100;
+        return {
+          lines,
+          subtotal,
+          tax: 0,
+          billDiscount: discount,
+          serviceCharge: 0,
+          packagingFee: 0,
+          tip: 0,
+          total: Math.round((subtotal - discount) * 100) / 100,
+          taxInclusive: false,
+          taxEnabled: true,
+          country: null,
+          currency: 'USD',
+          taxConfig: {},
+        };
+      },
+      createInTransaction: async (_tx: any, _user: AuthUser, dto: any) => {
+        const subtotal = dto.items.reduce(
+          (sum: number, line: any) =>
+            sum + Number(line.unitPrice ?? 0) * Number(line.quantity),
+          0,
+        );
+        const total =
+          Math.round(
+            (subtotal -
+              (dto.discount ?? 0) +
+              (dto.serviceCharge ?? 0) +
+              (dto.packagingFee ?? 0) +
+              (dto.tip ?? 0)) *
+              100,
+          ) / 100;
+        const sale = {
+          id: `sale${++seq}`,
+          receiptNo: `INV-${seq}`,
+          total,
+          items: dto.items,
+        };
+        created.push({ dto, sale });
+        return sale;
+      },
+    });
+
+    const service = new DiningService(
+      prisma,
+      sales,
+      stub<AuditService>({ record: async () => undefined }),
+      stub<RecipesService>({}),
+    );
+    return { service, created, paidIds, state };
+  };
+
+  // Item split: two payers, one line each side of the allocation. The
+  // discount and tip must be shared so the two sales still add to the check.
+  const itemHarness = makeHarness([
+    orderItem('i1', 10),
+    orderItem('i2', 10),
+    orderItem('i3', 10),
+  ]);
+  const itemResult = await itemHarness.service.checkout(user, 'd1', {
+    mode: 'ITEM',
+    groups: [
+      { items: [{ orderItemId: 'i1' }, { orderItemId: 'i2' }] },
+      { items: [{ orderItemId: 'i3' }] },
+    ],
+    discount: 1,
+    tip: 2,
+  });
+  assert.strictEqual(itemResult.sales.length, 2, 'one sale per payer group');
+  assert.deepStrictEqual(
+    [...itemHarness.paidIds].sort(),
+    ['i1', 'i2', 'i3'],
+    'every line is marked paid exactly once',
+  );
+  assert.ok(itemHarness.state.closed, 'the check closes after payment');
+  assert.ok(itemHarness.state.tableCleaned, 'the table moves to cleaning');
+  assert.strictEqual(
+    itemHarness.created[0].dto.diningSessionId,
+    'd1',
+    'each split sale links back to the check',
+  );
+  const allocatedDiscount = itemHarness.created.reduce(
+    (sum, c) => sum + (c.dto.discount ?? 0),
+    0,
+  );
+  const allocatedTip = itemHarness.created.reduce(
+    (sum, c) => sum + (c.dto.tip ?? 0),
+    0,
+  );
+  assert.strictEqual(allocatedDiscount, 1, 'discount is fully allocated');
+  assert.strictEqual(allocatedTip, 2, 'tip is fully allocated');
+  assert.strictEqual(
+    itemHarness.created.reduce((sum, c) => sum + c.sale.total, 0),
+    31,
+    'split sales add up to the check total',
+  );
+
+  // A partial item split is refused: this version pays whole checks only.
+  await assert.rejects(
+    itemHarness.service.checkout(user, 'd1', {
+      mode: 'ITEM',
+      groups: [{ items: [{ orderItemId: 'i1' }] }],
+    }),
+    /cover every unpaid line/,
+    'partial item splits are rejected',
+  );
+
+  // Equal split: one sale, several tender rows that cover it exactly.
+  const equalHarness = makeHarness([orderItem('e1', 10)]);
+  const equalResult = await equalHarness.service.checkout(user, 'd1', {
+    mode: 'EQUAL',
+    parts: 3,
+  });
+  assert.strictEqual(equalResult.sales.length, 1, 'equal split is one sale');
+  const payments = equalHarness.created[0].dto.payments as {
+    amount: number;
+  }[];
+  assert.strictEqual(payments.length, 3, 'one tender per payer');
+  assert.strictEqual(
+    Math.round(payments.reduce((sum, p) => sum + p.amount, 0) * 100) / 100,
+    10,
+    'equal tenders cover the sale exactly',
+  );
+}
+
+/**
+ * A printer target must be usable before it is saved: a network printer needs
+ * an address and a valid port, a Bluetooth/USB printer needs its device id,
+ * and paper/copies stay on the values the ticket renderer understands.
+ */
+function printerTargetsAreValidated() {
+  assert.strictEqual(
+    printerConfigProblem({
+      connection: PrinterConnection.NETWORK,
+      host: '192.168.1.51',
+      port: 9100,
+    }),
+    null,
+    'a network printer with an address is valid',
+  );
+  assert.match(
+    printerConfigProblem({
+      connection: PrinterConnection.NETWORK,
+      host: '   ',
+    }) ?? '',
+    /IP address/,
+    'a network printer without an address is refused',
+  );
+  assert.match(
+    printerConfigProblem({
+      connection: PrinterConnection.NETWORK,
+      host: '192.168.1.51',
+      port: 0,
+    }) ?? '',
+    /port/,
+    'an invalid port is refused',
+  );
+  assert.strictEqual(
+    printerConfigProblem({
+      connection: PrinterConnection.BLUETOOTH,
+      host: '00:11:22:33:44:55',
+    }),
+    null,
+    'a paired Bluetooth printer is valid',
+  );
+  assert.match(
+    printerConfigProblem({ connection: PrinterConnection.USB }) ?? '',
+    /device/,
+    'a USB printer needs a device id',
+  );
+  assert.match(
+    printerConfigProblem({
+      connection: PrinterConnection.NETWORK,
+      host: 'printer.local',
+      paperWidth: 70,
+    }) ?? '',
+    /58 or 80/,
+    'paper width stays 58 or 80 mm',
+  );
+  assert.match(
+    printerConfigProblem({
+      connection: PrinterConnection.NETWORK,
+      host: 'printer.local',
+      copies: 0,
+    }) ?? '',
+    /Copies/,
+    'copies stay between 1 and 5',
+  );
+}
+
 async function main() {
+  restaurantCountryAndBranchSettings();
+  menuServingWindows();
+  kitchenTicketsAndCheckTotals();
+  splitBillsAndLocaleFormatting();
+  printerTargetsAreValidated();
+  await diningCheckoutSplitsLinesAndCloses();
   subscriptionRules();
   dailyJobsFireAtShopTime();
   queryFlagsMeanWhatTheySay();

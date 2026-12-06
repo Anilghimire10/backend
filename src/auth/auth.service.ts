@@ -7,7 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { BusinessType, EmailTokenType, UserRole } from '@prisma/client';
+import { BusinessType, EmailTokenType, Prisma, UserRole } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { createHash, randomInt } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -22,15 +22,21 @@ import {
 } from '../common/subscription';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { SelectBusinessDto, SwitchBusinessDto } from './dto/business.dto';
 import {
   ChangePasswordDto,
   ForgotPasswordDto,
   ResetPasswordDto,
 } from './dto/password.dto';
+import { UpdatePreferencesDto } from './dto/preferences.dto';
 import { TX_OPTS } from '../common/prisma-tx';
 import { AuthUser } from '../common/types/auth-user';
 import { normalizeEmail } from '../common/email';
 import { PrincipalCache } from '../common/principal-cache';
+import {
+  countryProfile,
+  defaultCapabilityRows,
+} from '../common/business-profile';
 
 const CODE_TTL_MS = 15 * 60 * 1000; // verify/reset codes live 15 minutes
 /**
@@ -46,6 +52,30 @@ export const suspendedMessage = (reason?: string | null) =>
   reason
     ? `This business has been suspended: ${reason}. Please contact support.`
     : 'This business has been suspended. Please contact support.';
+
+/** Business columns needed to decide whether a session may enter it. */
+const membershipBusinessSelect = {
+  id: true,
+  name: true,
+  type: true,
+  currency: true,
+  timezone: true,
+  isSuspended: true,
+  suspendedReason: true,
+  isSubscribed: true,
+  subscribedTo: true,
+} satisfies Prisma.BusinessSelect;
+
+/** The user columns both sign-in and token renewal depend on. */
+type UserForSession = {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  tokenVersion: number;
+  lastActiveBusinessId: string | null;
+  locale?: string | null;
+};
 
 @Injectable()
 export class AuthService {
@@ -78,6 +108,10 @@ export class AuthService {
         message: 'New sign-ups are by invitation only at the moment. Contact us to get an account.',
       });
     }
+    if (!dto.country) {
+      throw new BadRequestException('Choose a country (Nepal or Japan) before signing up');
+    }
+    const profile = countryProfile(dto.country);
     const trialDays = await this.settings.trialDays();
     const email = normalizeEmail(dto.email);
     const existing = await this.prisma.user.findUnique({ where: { email } });
@@ -90,12 +124,20 @@ export class AuthService {
         data: {
           name: dto.businessName,
           type: dto.businessType ?? BusinessType.OTHER,
+          country: dto.country,
+          timezone: profile.timezone,
           ...(dto.salesModel ? { salesModel: dto.salesModel } : {}),
-          ...(dto.currency ? { currency: dto.currency.toUpperCase() } : {}),
+          currency: (dto.currency ?? profile.currency).toUpperCase(),
           // Every signup starts on a trial; an admin extends it once paid.
           subscribedTo: trialEndsAt(trialDays),
         },
       });
+      const capabilities = defaultCapabilityRows(business.type);
+      if (capabilities.length) {
+        await tx.businessCapability.createMany({
+          data: capabilities.map((c) => ({ businessId: business.id, ...c })),
+        });
+      }
       const store = await tx.store.create({
         data: { businessId: business.id, name: 'Main Store' },
       });
@@ -107,6 +149,16 @@ export class AuthService {
           name: dto.name,
           passwordHash,
           role: UserRole.OWNER,
+          lastActiveBusinessId: business.id,
+        },
+      });
+      // The membership is what sign-in and authorization resolve against.
+      await tx.businessMember.create({
+        data: {
+          businessId: business.id,
+          userId: user.id,
+          role: UserRole.OWNER,
+          storeId: store.id,
         },
       });
       return { business, user };
@@ -180,7 +232,7 @@ export class AuthService {
       });
     }
 
-    return this.issueToken(user.id, user.businessId, user);
+    return this.beginSession(user, undefined, true);
   }
 
   /** Re-send a verification code. Always responds the same way (no enumeration). */
@@ -202,16 +254,6 @@ export class AuthService {
   async login(dto: LoginDto) {
     const user = await this.prisma.user.findUnique({
       where: { email: normalizeEmail(dto.email) },
-      include: {
-        business: {
-          select: {
-            isSuspended: true,
-            suspendedReason: true,
-            isSubscribed: true,
-            subscribedTo: true,
-          },
-        },
-      },
     });
     if (!user || !user.isActive) {
       throw new UnauthorizedException('Invalid credentials');
@@ -223,23 +265,12 @@ export class AuthService {
         'Please verify your email before signing in.',
       );
     }
-    if (user.business.isSuspended) {
-      throw new UnauthorizedException(suspendedMessage(user.business.suspendedReason));
-    }
-    if (!isSubscriptionActive(user.business)) {
-      throw new SubscriptionInactiveException(user.business);
-    }
 
-    void this.audit.record({
-      businessId: user.businessId,
-      userId: user.id,
-      userName: user.name,
-      action: 'auth.login',
-      entity: 'auth',
-      summary: 'Signed in',
-    });
-
-    return this.issueToken(user.id, user.businessId, user);
+    // The active business comes from a membership; the password check above
+    // is global to the user. If there is no recorded choice and more than one
+    // business is available, the caller gets a short-lived selection token
+    // instead of an access token.
+    return this.beginSession(user);
   }
 
   /** Start a password reset. Always responds the same way (no enumeration). */
@@ -287,7 +318,11 @@ export class AuthService {
   }
 
   /** Change password for the signed-in user (requires the current password). */
-  async changePassword(userId: string, dto: ChangePasswordDto) {
+  async changePassword(
+    userId: string,
+    dto: ChangePasswordDto,
+    activeBusinessId?: string,
+  ) {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new UnauthorizedException();
     const valid = await argon2.verify(user.passwordHash, dto.currentPassword);
@@ -304,7 +339,7 @@ export class AuthService {
     this.principals.evict(userId);
     return {
       message: 'Password changed.',
-      ...this.issueToken(updated.id, updated.businessId, updated),
+      ...(await this.beginSession(updated, activeBusinessId)),
     };
   }
 
@@ -324,38 +359,249 @@ export class AuthService {
     return { message: 'Signed out.' };
   }
 
-  async me(userId: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: { business: true, store: true },
+  /**
+   * The businesses this user can enter, with the role and store they hold in
+   * each. Used by the account picker and the business switcher.
+   */
+  async listBusinesses(userId: string, activeBusinessId?: string) {
+    const memberships = await this.prisma.businessMember.findMany({
+      where: { userId, isActive: true },
+      include: {
+        business: { select: membershipBusinessSelect },
+        store: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'asc' },
     });
-    if (!user) throw new UnauthorizedException();
+    return memberships.map((m) => ({
+      businessId: m.businessId,
+      business: m.business,
+      role: m.role,
+      storeId: m.storeId,
+      store: m.store,
+      isActive: m.isActive,
+      isCurrent: m.businessId === activeBusinessId,
+    }));
+  }
+
+  /**
+   * Switch the caller's active business and hand back a token scoped to it.
+   * The membership row is the authority for role and store, so the new token
+   * can never inherit the previous business's permissions.
+   */
+  async switchBusiness(actor: AuthUser, dto: SwitchBusinessDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.userId },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        tokenVersion: true,
+        lastActiveBusinessId: true,
+        isActive: true,
+        locale: true,
+      },
+    });
+    if (!user || !user.isActive) throw new UnauthorizedException();
+
+    const membership = await this.prisma.businessMember.findUnique({
+      where: {
+        businessId_userId: {
+          businessId: dto.businessId,
+          userId: actor.userId,
+        },
+      },
+      include: { business: { select: membershipBusinessSelect } },
+    });
+    if (!membership || !membership.isActive) {
+      throw new ForbiddenException('You do not have access to that business');
+    }
+    this.assertBusinessActive(membership.business);
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastActiveBusinessId: membership.businessId },
+    });
+    void this.audit.record({
+      businessId: membership.businessId,
+      userId: user.id,
+      userName: user.name,
+      action: 'business.switch',
+      entity: 'business',
+      entityId: membership.businessId,
+      summary: `Switched active business to ${membership.business.name}`,
+    });
+    return this.issueToken(user, membership);
+  }
+
+  /**
+   * Finish sign-in when the account has several businesses and none was
+   * recorded. The selection token proves the password was just checked but is
+   * not a usable access token (JwtStrategy rejects its purpose).
+   */
+  async selectBusiness(dto: SelectBusinessDto) {
+    let payload: { sub?: string; tv?: number; purpose?: string };
+    try {
+      payload = await this.jwt.verifyAsync(dto.selectionToken);
+    } catch {
+      throw new UnauthorizedException(
+        'That business selection has expired. Please sign in again.',
+      );
+    }
+    if (payload.purpose !== 'business-selection' || !payload.sub) {
+      throw new UnauthorizedException('Invalid business selection token');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        tokenVersion: true,
+        lastActiveBusinessId: true,
+        isActive: true,
+        emailVerified: true,
+        locale: true,
+      },
+    });
+    if (!user || !user.isActive || !user.emailVerified) {
+      throw new UnauthorizedException('Invalid business selection token');
+    }
+    if ((payload.tv ?? 0) !== user.tokenVersion) {
+      throw new UnauthorizedException('Please sign in again.');
+    }
+
+    const membership = await this.prisma.businessMember.findUnique({
+      where: {
+        businessId_userId: {
+          businessId: dto.businessId,
+          userId: user.id,
+        },
+      },
+      include: { business: { select: membershipBusinessSelect } },
+    });
+    if (!membership || !membership.isActive) {
+      throw new ForbiddenException('You do not have access to that business');
+    }
+    this.assertBusinessActive(membership.business);
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastActiveBusinessId: membership.businessId },
+    });
+    void this.audit.record({
+      businessId: membership.businessId,
+      userId: user.id,
+      userName: user.name,
+      action: 'auth.login',
+      entity: 'auth',
+      summary: 'Signed in',
+    });
+    return this.issueToken(user, membership);
+  }
+
+  /** Save the signed-in user's language, independent of business country. */
+  async updatePreferences(
+    userId: string,
+    businessId: string,
+    dto: UpdatePreferencesDto,
+  ) {
+    const user = await this.prisma.user.update({
+      where: { id: userId },
+      data: dto.locale === undefined ? {} : { locale: dto.locale },
+      select: { id: true, name: true, email: true, locale: true },
+    });
+    const membership = await this.prisma.businessMember.findUnique({
+      where: { businessId_userId: { businessId, userId } },
+      include: { business: { select: { country: true } } },
+    });
+    const fallback = membership?.business.country
+      ? countryProfile(membership.business.country).locale
+      : 'en';
+    return { ...user, effectiveLocale: user.locale ?? fallback };
+  }
+
+  async me(userId: string, activeBusinessId: string) {
+    const [user, membership] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        include: { store: true },
+      }),
+      this.prisma.businessMember.findUnique({
+        where: {
+          businessId_userId: { businessId: activeBusinessId, userId },
+        },
+        include: { business: true, store: true },
+      }),
+    ]);
+    if (!user || !membership || !membership.isActive) {
+      throw new UnauthorizedException();
+    }
     const { passwordHash, ...safe } = user;
 
     // Billing/platform-admin fields are deliberately withheld from every
     // role except OWNER/MANAGER, matching the @Roles(OWNER, MANAGER) gate
     // on GET /business -- otherwise this endpoint hands any CASHIER/
     // STOCK_KEEPER the same subscription/suspension data that route
-    // withholds from them.
+    // withholds from them. The role is the membership's, not the legacy
+    // user column, so it reflects the business currently in use.
     const canSeeAdminFields =
-      user.role === UserRole.OWNER || user.role === UserRole.MANAGER;
-    if (!canSeeAdminFields && safe.business) {
-      const { isSubscribed, subscribedTo, isSuspended, ...restrictedBusiness } =
-        safe.business;
-      safe.business = restrictedBusiness as typeof safe.business;
-      return safe;
-    }
+      membership.role === UserRole.OWNER || membership.role === UserRole.MANAGER;
+    const business = canSeeAdminFields
+      ? membership.business
+      : (({ isSubscribed, subscribedTo, isSuspended, suspendedReason, ...rest }) => rest)(
+          membership.business,
+        );
+
+    const capabilityRows = await this.prisma.businessCapability.findMany({
+      where: { businessId: membership.businessId, enabled: true },
+      select: { key: true },
+      orderBy: { key: 'asc' },
+    });
+    // The user's own language wins; otherwise the business country's locale,
+    // then English. Formatting carries the store's timezone so dates and
+    // receipts agree with the branch the staff member is standing in.
+    const effectiveLocale =
+      user.locale ??
+      (membership.business.country
+        ? countryProfile(membership.business.country).locale
+        : 'en');
+    const result: Record<string, unknown> = {
+      ...safe,
+      businessId: membership.businessId,
+      role: membership.role,
+      storeId: membership.storeId ?? user.storeId,
+      store: membership.store ?? user.store,
+      business,
+      // Enabled feature switches, for the shop app's navigation and route
+      // guards. Shared code checks rows, not Business.type.
+      capabilities: capabilityRows.map((c) => c.key),
+      countryProfile: membership.business.country
+        ? countryProfile(membership.business.country)
+        : null,
+      effectiveLocale,
+      formatting: {
+        locale: effectiveLocale,
+        timezone: membership.store?.timezone ?? membership.business.timezone,
+        currency: membership.store?.currency ?? membership.business.currency,
+      },
+    };
 
     // Where the subscription stands, for the shop app's trial / renewal
     // banner. Owners and managers only, same as the raw fields above: they
     // are the ones who can act on it.
-    const paymentCount = await this.prisma.subscriptionPayment.count({
-      where: { businessId: user.businessId },
-    });
-    return {
-      ...safe,
-      subscription: subscriptionSummary(user.business, paymentCount),
-    };
+    if (canSeeAdminFields) {
+      const paymentCount = await this.prisma.subscriptionPayment.count({
+        where: { businessId: membership.businessId },
+      });
+      result.subscription = subscriptionSummary(
+        membership.business,
+        paymentCount,
+      );
+    }
+    return result;
   }
 
   // ----- One-time code helpers -----
@@ -465,19 +711,116 @@ export class AuthService {
     return { token, expiresAt: new Date(Date.now() + minutes * 60_000) };
   }
 
+  /**
+   * Resolve the business a session should enter. Resumes the recorded choice
+   * when it is still an active membership; otherwise a single membership is
+   * used. With several choices and no valid recorded one, a selection token is
+   * returned so the user can pick — no access token is minted.
+   */
+  private async beginSession(
+    user: UserForSession,
+    preferredBusinessId?: string,
+    audit = false,
+  ) {
+    const memberships = await this.prisma.businessMember.findMany({
+      where: { userId: user.id, isActive: true },
+      include: { business: { select: membershipBusinessSelect } },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!memberships.length) {
+      throw new UnauthorizedException(
+        'You do not have access to any active business. Contact support.',
+      );
+    }
+
+    const preferred = preferredBusinessId ?? user.lastActiveBusinessId;
+    const membership =
+      memberships.find((m) => m.businessId === preferred) ??
+      (memberships.length === 1 ? memberships[0] : null);
+
+    if (!membership) {
+      return {
+        requiresBusinessSelection: true as const,
+        selectionToken: this.selectionToken(user),
+        businesses: memberships.map((m) => ({
+          businessId: m.businessId,
+          name: m.business.name,
+          type: m.business.type,
+          currency: m.business.currency,
+          role: m.role,
+          storeId: m.storeId,
+        })),
+      };
+    }
+
+    this.assertBusinessActive(membership.business);
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastActiveBusinessId: membership.businessId },
+    });
+    if (audit) {
+      void this.audit.record({
+        businessId: membership.businessId,
+        userId: user.id,
+        userName: user.name,
+        action: 'auth.login',
+        entity: 'auth',
+        summary: 'Signed in',
+      });
+    }
+    return this.issueToken(user, membership);
+  }
+
+  /** Short-lived proof of a completed password check, for business selection. */
+  private selectionToken(user: UserForSession) {
+    return this.jwt.sign(
+      {
+        sub: user.id,
+        tv: user.tokenVersion,
+        purpose: 'business-selection' as const,
+      },
+      { expiresIn: '10m' },
+    );
+  }
+
+  private assertBusinessActive(business: {
+    isSuspended: boolean;
+    suspendedReason: string | null;
+    isSubscribed: boolean;
+    subscribedTo: Date | null;
+  }) {
+    if (business.isSuspended) {
+      throw new UnauthorizedException(
+        suspendedMessage(business.suspendedReason),
+      );
+    }
+    if (!isSubscriptionActive(business)) {
+      throw new SubscriptionInactiveException(business);
+    }
+  }
+
   private issueToken(
-    userId: string,
-    businessId: string,
-    user: { email: string; name: string; role: UserRole; tokenVersion: number },
+    user: Pick<
+      UserForSession,
+      'id' | 'email' | 'name' | 'tokenVersion' | 'locale'
+    >,
+    membership: { businessId: string; role: UserRole },
   ) {
     const accessToken = this.jwt.sign({
-      sub: userId,
-      businessId,
+      sub: user.id,
+      businessId: membership.businessId,
       tv: user.tokenVersion,
     });
     return {
       accessToken,
-      user: { id: userId, email: user.email, name: user.name, role: user.role },
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: membership.role,
+        businessId: membership.businessId,
+        locale: user.locale ?? null,
+      },
     };
   }
 }

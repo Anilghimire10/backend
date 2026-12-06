@@ -163,6 +163,16 @@ export class CreateProductDto {
 
   @ApiPropertyOptional({
     description:
+      'Track this product\'s own stock. Turn off for a restaurant dish whose ' +
+      'ingredients are deducted through a recipe instead.',
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  stockTracked?: boolean;
+
+  @ApiPropertyOptional({
+    description:
       'Make this a variant of another product (usually created via POST /products/:id/variants)',
   })
   @IsOptional()

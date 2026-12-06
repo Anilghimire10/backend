@@ -29,6 +29,11 @@ import { PurchasesModule } from './purchases/purchases.module';
 import { CustomersModule } from './customers/customers.module';
 import { SalesModule } from './sales/sales.module';
 import { ReportsModule } from './reports/reports.module';
+import { MenuModule } from './menu/menu.module';
+import { DiningModule } from './dining/dining.module';
+import { KitchenModule } from './kitchen/kitchen.module';
+import { RecipesModule } from './recipes/recipes.module';
+import { PrintersModule } from './printers/printers.module';
 import { CreditModule } from './credit/credit.module';
 import { ShiftsModule } from './shifts/shifts.module';
 import { SettingsModule } from './settings/settings.module';
@@ -76,6 +81,11 @@ import { ImpersonationReadOnlyGuard } from './common/guards/impersonation-read-o
     PurchasesModule,
     CustomersModule,
     SalesModule,
+    MenuModule,
+    DiningModule,
+    KitchenModule,
+    RecipesModule,
+    PrintersModule,
     ReportsModule,
     CreditModule,
     ShiftsModule,

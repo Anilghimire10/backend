@@ -20,7 +20,43 @@ enum BusinessType {
   GROCERY
   PHARMACY
   RETAIL
+  RESTAURANT
   OTHER
+}
+
+/// Country the business operates in. One country and one currency per
+/// business for v1; branch overrides are limited to currency/timezone/tax.
+enum CountryCode {
+  NP // Nepal
+  JP // Japan
+}
+
+/// Feature switches attached to a business. Shared code checks these instead
+/// of branching on BusinessType, so a restaurant feature can be enabled or
+/// rolled back without changing code paths elsewhere.
+enum BusinessCapabilityKey {
+  DIGITAL_MENU
+  TABLE_SERVICE
+  KITCHEN_DISPLAY
+  RECIPE_STOCK
+  SPLIT_BILLS
+}
+
+/// What a printer is for. KOT = kitchen order ticket, BOT = bar order ticket.
+/// The receipt printer also kicks the cash drawer on a cash sale.
+enum PrinterRole {
+  RECEIPT
+  KOT
+  BOT
+  LABEL
+}
+
+/// How the app reaches a printer. Network is the primary path (raw ESC/POS on
+/// port 9100); Bluetooth and USB cover portable printers.
+enum PrinterConnection {
+  NETWORK
+  BLUETOOTH
+  USB
 }
 
 // How the business sells — retail (to end customers) vs wholesale (bulk/B2B).
@@ -156,6 +192,9 @@ model Business {
   name                  String
   type                  BusinessType @default(OTHER)
   salesModel            SalesModel   @default(RETAIL)
+  /// Set at onboarding. Null only on businesses created before country
+  /// identity existed; new signups/onboarding must choose NP or JP.
+  country               CountryCode?
   currency              String       @default("USD")
   /// IANA zone the shop's day is cut on -- reports, day buckets and the
   /// hour-of-day chart all key off this, not off the server's UTC clock.
@@ -164,6 +203,8 @@ model Business {
   showTaxIdOnBill       Boolean      @default(false) // when on, the PAN/VAT number prints on bills
   taxInclusive          Boolean      @default(false) // selling prices include tax (backed out at sale time)
   taxEnabled            Boolean      @default(true) // master switch: when off, no sale charges tax
+  receiptHeader         String? // default receipt header, inherited by branches
+  receiptFooter         String? // default receipt footer, inherited by branches
   /// Cashiers count the drawer without being shown what it should hold, and
   /// never see the variance. Owners and managers always see both.
   shiftBlindClose       Boolean      @default(false)
@@ -183,47 +224,78 @@ model Business {
   adminNotes           BusinessNote[]
   emailLogs            EmailLog[]
 
-  stores         Store[]
-  users          User[]
-  taxes          Tax[]
-  categories     Category[]
-  products       Product[]
-  suppliers      Supplier[]
-  customers      Customer[]
-  purchases      Purchase[]
-  sales          Sale[]
-  stockItems     StockItem[]
-  stockMovements StockMovement[]
-  batches        Batch[]
-  notifications  Notification[]
-  auditLogs      AuditLog[]
-  supportTickets SupportTicket[]
-  shifts         Shift[]
-  cashMovements  CashMovement[]
-  payments       Payment[]
-  serials        Serial[]
+  stores           Store[]
+  users            User[]
+  members          BusinessMember[]
+  capabilities     BusinessCapability[]
+  modifierGroups   ModifierGroup[]
+  menuAvailability ProductStoreAvailability[]
+  /// Users whose last active business is this one (resumed at sign-in).
+  lastActiveUsers  User[]                     @relation("UserLastActiveBusiness")
+  taxes            Tax[]
+  categories       Category[]
+  products         Product[]
+  suppliers        Supplier[]
+  customers        Customer[]
+  purchases        Purchase[]
+  sales            Sale[]
+  stockItems       StockItem[]
+  stockMovements   StockMovement[]
+  batches          Batch[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+  supportTickets   SupportTicket[]
+  shifts           Shift[]
+  cashMovements    CashMovement[]
+  payments         Payment[]
+  serials          Serial[]
+  restaurantTables RestaurantTable[]
+  diningSessions   DiningSession[]
+  diningOrderItems DiningOrderItem[]
+  kitchenStations  KitchenStation[]
+  stationRoutes    KitchenStationProduct[]
+  kitchenTickets   KitchenTicket[]
+  printers         Printer[]
+  recipes          Recipe[]
 }
 
 model Store {
-  id         String   @id @default(cuid())
-  businessId String
-  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  name       String
-  address    String?
-  phone      String?
-  isActive   Boolean  @default(true)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  id               String   @id @default(cuid())
+  businessId       String
+  business         Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name             String
+  address          String?
+  phone            String?
+  isActive         Boolean  @default(true)
+  // Branch overrides. Null means "inherit the business setting"; this keeps
+  // one source of truth while letting a branch differ where it must.
+  currency         String?
+  timezone         String?
+  taxEnabled       Boolean?
+  taxInclusive     Boolean?
+  receiptHeader    String?
+  receiptFooter    String?
+  receiptShowTaxId Boolean?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
-  users          User[]
-  stockItems     StockItem[]
-  stockMovements StockMovement[]
-  purchases      Purchase[]
-  sales          Sale[]
-  batches        Batch[]
-  shifts         Shift[]
-  payments       Payment[]
-  serials        Serial[]
+  users            User[]
+  members          BusinessMember[]
+  stockItems       StockItem[]
+  stockMovements   StockMovement[]
+  purchases        Purchase[]
+  sales            Sale[]
+  batches          Batch[]
+  shifts           Shift[]
+  payments         Payment[]
+  serials          Serial[]
+  menuAvailability ProductStoreAvailability[]
+  restaurantTables RestaurantTable[]
+  diningSessions   DiningSession[]
+  kitchenStations  KitchenStation[]
+  stationRoutes    KitchenStationProduct[]
+  kitchenTickets   KitchenTicket[]
+  printers         Printer[]
 
   @@index([businessId])
 }
@@ -231,34 +303,90 @@ model Store {
 // ---------- Identity ----------
 
 model User {
-  id            String   @id @default(cuid())
-  businessId    String
-  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  storeId       String? // default store for this user (optional)
-  store         Store?   @relation(fields: [storeId], references: [id])
-  email         String   @unique // globally unique -> simple login
-  passwordHash  String
-  name          String
-  role          UserRole @default(CASHIER)
-  isActive      Boolean  @default(true)
-  emailVerified Boolean  @default(false)
+  id                   String    @id @default(cuid())
+  businessId           String
+  business             Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId              String? // default store for this user (optional)
+  store                Store?    @relation(fields: [storeId], references: [id])
+  /// Business the user most recently worked in. Sign-in resumes this when the
+  /// membership is still active; null means "choose" if they have more than one.
+  lastActiveBusinessId String?
+  lastActiveBusiness   Business? @relation("UserLastActiveBusiness", fields: [lastActiveBusinessId], references: [id], onDelete: SetNull)
+  email                String    @unique // globally unique -> simple login
+  passwordHash         String
+  name                 String
+  role                 UserRole  @default(CASHIER)
+  /// Chosen UI/receipt language, independent of the business country. Null
+  /// falls back to the country profile's locale, then English.
+  locale               String?
+  isActive             Boolean   @default(true)
+  emailVerified        Boolean   @default(false)
   // Bumped whenever the password changes. Access tokens carry the value they
   // were minted with, so raising it invalidates every token issued before —
   // without it, a stolen token outlived the reset meant to kill it by up to
   // JWT_EXPIRES_IN (7 days).
-  tokenVersion  Int      @default(0)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  tokenVersion         Int       @default(0)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
-  sales          Sale[]
-  stockMovements StockMovement[]
-  emailTokens    EmailToken[]
-  auditLogs      AuditLog[]
-  supportTickets SupportTicket[]
-  payments       Payment[]
-  shifts         Shift[]
-  cashMovements  CashMovement[]
+  sales            Sale[]
+  stockMovements   StockMovement[]
+  emailTokens      EmailToken[]
+  auditLogs        AuditLog[]
+  supportTickets   SupportTicket[]
+  payments         Payment[]
+  shifts           Shift[]
+  cashMovements    CashMovement[]
+  memberships      BusinessMember[]
+  sessionsOpened   DiningSession[]   @relation("SessionOpenedBy")
+  sessionsClosed   DiningSession[]   @relation("SessionClosedBy")
+  diningOrderItems DiningOrderItem[]
+  kitchenTickets   KitchenTicket[]   @relation("TicketCreatedBy")
 
+  @@index([businessId])
+  @@index([lastActiveBusinessId])
+}
+
+// A user's access to one business. A user has one membership per business they
+// can sign in to; the role and store on the membership decide what they may do
+// while that business is active.
+//
+// During the compatibility period User.businessId/role/storeId stay populated
+// with the user's original business so existing code keeps working. The JWT
+// principal is resolved from the membership, not from those legacy fields.
+model BusinessMember {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role       UserRole @default(CASHIER)
+  /// Store this member is pinned to inside the business.
+  storeId    String?
+  store      Store?   @relation(fields: [storeId], references: [id])
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([businessId, userId])
+  @@index([userId, isActive])
+  @@index([businessId])
+  @@index([storeId])
+}
+
+/// One feature switch for a business. Rows are created from the defaults for
+/// the business type at onboarding and can then be changed per tenant.
+model BusinessCapability {
+  id         String                @id @default(cuid())
+  businessId String
+  business   Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  key        BusinessCapabilityKey
+  enabled    Boolean               @default(true)
+  config     Json?
+  createdAt  DateTime              @default(now())
+  updatedAt  DateTime              @updatedAt
+
+  @@unique([businessId, key])
   @@index([businessId])
 }
 
@@ -335,6 +463,10 @@ model Product {
   isRxRequired Boolean    @default(false) // pharmacy: prescription required
   trackBatches Boolean    @default(false) // enable batch/expiry tracking
   trackSerials Boolean    @default(false) // enable per-unit serial/IMEI tracking
+  /// Whether this product keeps its own stock balance. Retail goods do; a
+  /// restaurant dish usually does not -- its ingredients are deducted through
+  /// a Recipe instead. Default true so every existing product behaves as before.
+  stockTracked Boolean    @default(true)
   reorderLevel Int        @default(0)
   isActive     Boolean    @default(true)
   createdAt    DateTime   @default(now())
@@ -349,17 +481,110 @@ model Product {
   variantName String? // display label, e.g. "Red / XL"
   attributes  Json? // the options behind that label, e.g. {"Colour":"Red","Size":"XL"}
 
-  stockItems     StockItem[]
-  batches        Batch[]
-  stockMovements StockMovement[]
-  saleItems      SaleItem[]
-  purchaseItems  PurchaseItem[]
-  serials        Serial[]
+  stockItems         StockItem[]
+  batches            Batch[]
+  stockMovements     StockMovement[]
+  saleItems          SaleItem[]
+  purchaseItems      PurchaseItem[]
+  serials            Serial[]
+  translations       ProductTranslation[]
+  modifierGroups     ModifierGroup[]
+  menuAvailability   ProductStoreAvailability[]
+  diningOrderItems   DiningOrderItem[]
+  stationRoutes      KitchenStationProduct[]
+  kitchenTicketLines KitchenTicketLine[]
+  /// The recipe that turns this menu item into ingredient usage, if any.
+  recipe             Recipe?                    @relation("DishRecipe")
+  recipeItems        RecipeItem[]               @relation("RecipeIngredients")
 
   @@unique([businessId, sku])
   @@unique([businessId, barcode])
   @@index([businessId])
   @@index([parentId])
+}
+
+/// A menu item's name/description in one language. English lives on
+/// Product.name/description; rows here add the others. A missing translation
+/// falls back to the product's base text, never to a blank label.
+model ProductTranslation {
+  id          String   @id @default(cuid())
+  productId   String
+  product     Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  locale      String // BCP-47, e.g. "ja" or "en"
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([productId, locale])
+  @@index([productId])
+}
+
+/// A set of choices offered with one menu item ("Size", "Spice level").
+/// Options carry a price delta; minSelect/maxSelect say what a valid pick is.
+model ModifierGroup {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name       String
+  /// 0 = optional; 1+ = the customer must pick at least this many.
+  minSelect  Int      @default(0)
+  /// Upper bound, and the cap for "pick any N". Always >= 1.
+  maxSelect  Int      @default(1)
+  sortOrder  Int      @default(0)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  options ModifierOption[]
+
+  @@index([businessId])
+  @@index([productId])
+}
+
+model ModifierOption {
+  id         String        @id @default(cuid())
+  groupId    String
+  group      ModifierGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  name       String
+  /// Added to the item's base price when this option is chosen.
+  priceDelta Decimal       @default(0) @db.Decimal(12, 2)
+  sortOrder  Int           @default(0)
+  isActive   Boolean       @default(true)
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  @@index([groupId])
+}
+
+/// Per-branch menu availability: whether an item is on offer at this store,
+/// whether it has sold out today, and the hours/days it can be ordered.
+/// A StockItem row still says the store carries the product; this row adds
+/// the menu-level switches on top.
+model ProductStoreAvailability {
+  id            String   @id @default(cuid())
+  businessId    String
+  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId       String
+  store         Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  productId     String
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  isAvailable   Boolean  @default(true)
+  isSoldOut     Boolean  @default(false)
+  /// "HH:MM" in the store's timezone. Both null means all day.
+  availableFrom String?
+  availableTo   String?
+  /// 0 = Sunday ... 6 = Saturday. Empty means every day.
+  daysOfWeek    Int[]    @default([])
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([storeId, productId])
+  @@index([businessId])
+  @@index([productId])
 }
 
 // ---------- Stock ----------
@@ -549,47 +774,62 @@ model Customer {
 // ---------- Sales / POS ----------
 
 model Sale {
-  id              String        @id @default(cuid())
+  id              String         @id @default(cuid())
   businessId      String
-  business        Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  business        Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
   storeId         String
-  store           Store         @relation(fields: [storeId], references: [id])
+  store           Store          @relation(fields: [storeId], references: [id])
   userId          String?
-  user            User?         @relation(fields: [userId], references: [id])
+  user            User?          @relation(fields: [userId], references: [id])
   customerId      String?
-  customer        Customer?     @relation(fields: [customerId], references: [id])
+  customer        Customer?      @relation(fields: [customerId], references: [id])
   shiftId         String? // till session this sale was rung up in
-  shift           Shift?        @relation(fields: [shiftId], references: [id])
+  shift           Shift?         @relation(fields: [shiftId], references: [id])
   receiptNo       String
-  status          SaleStatus    @default(COMPLETED)
-  subtotal        Decimal       @default(0) @db.Decimal(12, 2)
-  discount        Decimal       @default(0) @db.Decimal(12, 2)
-  tax             Decimal       @default(0) @db.Decimal(12, 2)
-  total           Decimal       @default(0) @db.Decimal(12, 2)
+  status          SaleStatus     @default(COMPLETED)
+  subtotal        Decimal        @default(0) @db.Decimal(12, 2)
+  discount        Decimal        @default(0) @db.Decimal(12, 2)
+  tax             Decimal        @default(0) @db.Decimal(12, 2)
+  total           Decimal        @default(0) @db.Decimal(12, 2)
   // Snapshot of Business.taxInclusive when the sale was priced. When true,
   // each line's unitPrice already contains its tax, so net is backed out of
   // it rather than tax being added on top. Snapshotted so flipping the
   // setting never re-reads old sales.
-  taxInclusive    Boolean       @default(false)
+  taxInclusive    Boolean        @default(false)
+  // Local settings in force at checkout. Snapshotted so a later business,
+  // branch or tax-config change never reinterprets an old sale.
+  country         CountryCode?
+  currency        String?
+  taxEnabled      Boolean        @default(true)
+  taxConfig       Json?
   // Money handed back on returns against this sale. Revenue is
   // `total - refundedTotal`, which is why a part return no longer has to
   // exclude the whole sale from the books to avoid overstating it.
-  refundedTotal   Decimal       @default(0) @db.Decimal(12, 2)
-  paymentMethod   PaymentMethod @default(CASH)
-  amountPaid      Decimal       @default(0) @db.Decimal(12, 2)
+  refundedTotal   Decimal        @default(0) @db.Decimal(12, 2)
+  paymentMethod   PaymentMethod  @default(CASH)
+  amountPaid      Decimal        @default(0) @db.Decimal(12, 2)
   prescriptionRef String? // pharmacy: prescription reference
   note            String?
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  // Restaurant charges. All three are added after tax and are not taxed.
+  serviceCharge   Decimal        @default(0) @db.Decimal(12, 2)
+  packagingFee    Decimal        @default(0) @db.Decimal(12, 2)
+  tip             Decimal        @default(0) @db.Decimal(12, 2)
+  /// The dining check this sale settled. Null for ordinary counter sales.
+  diningSessionId String?
+  diningSession   DiningSession? @relation(fields: [diningSessionId], references: [id])
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 
-  items    SaleItem[]
-  payments Payment[]
-  serials  Serial[]
+  items            SaleItem[]
+  payments         Payment[]
+  serials          Serial[]
+  diningOrderItems DiningOrderItem[]
 
   @@unique([businessId, receiptNo])
   @@index([businessId])
   @@index([storeId])
   @@index([shiftId])
+  @@index([diningSessionId])
   @@index([createdAt])
   // Every sale list filters on businessId and sorts/ranges on createdAt;
   // the two single-column indexes above can't serve that as one lookup.
@@ -610,8 +850,29 @@ model SaleItem {
   taxRate     Decimal @default(0) @db.Decimal(5, 2)
   lineTotal   Decimal @db.Decimal(12, 2)
   returnedQty Decimal @default(0) @db.Decimal(12, 3)
+  /// Restaurant: free-text line note ("no onions") and the seat it belongs to.
+  note        String?
+  seat        Int?
+
+  modifiers SaleItemModifier[]
 
   @@index([saleId])
+}
+
+/// The modifiers chosen for a sale line, snapshotted so a later menu edit
+/// never changes what an old receipt says or what was charged.
+model SaleItemModifier {
+  id         String   @id @default(cuid())
+  saleItemId String
+  saleItem   SaleItem @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+  groupId    String? // source ids are informational; the row survives deletion
+  groupName  String
+  optionId   String?
+  optionName String
+  priceDelta Decimal  @default(0) @db.Decimal(12, 2)
+  quantity   Int      @default(1)
+
+  @@index([saleItemId])
 }
 
 // ---------- Till sessions ----------
@@ -966,4 +1227,320 @@ model PlatformSettings {
   auditRetentionDays Int?
   updatedAt          DateTime @updatedAt
   updatedBy          String? // admin email snapshot
+}
+
+// ---------- Restaurant tables & dining sessions (Step 6) ----------
+
+enum TableStatus {
+  AVAILABLE
+  OCCUPIED
+  CLEANING
+  OUT_OF_SERVICE
+}
+
+enum DiningSessionType {
+  DINE_IN
+  TAKEAWAY
+}
+
+enum DiningSessionStatus {
+  OPEN
+  CLOSED
+  CANCELLED
+}
+
+enum DiningOrderItemStatus {
+  ORDERED // added to the check, not yet fired
+  SENT // sent to the kitchen
+  READY
+  SERVED
+  VOIDED
+}
+
+/// A physical table at one branch. The status is a quick view for the table
+/// map; the open DiningSession is what actually says the table is in use.
+model RestaurantTable {
+  id         String      @id @default(cuid())
+  businessId String
+  business   Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId    String
+  store      Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  code       String // "T1", "Patio-3"
+  name       String?
+  seats      Int         @default(2)
+  room       String? // section/floor name
+  status     TableStatus @default(AVAILABLE)
+  isActive   Boolean     @default(true)
+  sortOrder  Int         @default(0)
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+
+  sessions DiningSession[]
+
+  @@unique([storeId, code])
+  @@index([businessId])
+  @@index([storeId])
+}
+
+/// One visit: a dine-in table's open check, or a takeaway order. Items are
+/// added as rounds and only become a Sale at checkout (Step 9).
+model DiningSession {
+  id           String              @id @default(cuid())
+  businessId   String
+  business     Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId      String
+  store        Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  tableId      String?
+  table        RestaurantTable?    @relation(fields: [tableId], references: [id])
+  code         String // short human reference shown on the table card
+  type         DiningSessionType   @default(DINE_IN)
+  status       DiningSessionStatus @default(OPEN)
+  guestCount   Int?
+  note         String?
+  openedById   String
+  openedBy     User                @relation("SessionOpenedBy", fields: [openedById], references: [id])
+  closedById   String?
+  closedBy     User?               @relation("SessionClosedBy", fields: [closedById], references: [id])
+  openedAt     DateTime            @default(now())
+  closedAt     DateTime?
+  /// When one table is combined into another, the absorbed session points at
+  /// the survivor. Its items move across; the row stays for the audit trail.
+  mergedIntoId String?
+  mergedInto   DiningSession?      @relation("SessionMerge", fields: [mergedIntoId], references: [id])
+  mergedFrom   DiningSession[]     @relation("SessionMerge")
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  items          DiningOrderItem[]
+  kitchenTickets KitchenTicket[]
+  sales          Sale[]
+
+  @@unique([businessId, code])
+  @@index([businessId, status])
+  @@index([storeId, status])
+  @@index([tableId, status])
+}
+
+/// One line on an open check. Priced and named when it is added, so a menu
+/// edit later cannot change what the guest already ordered.
+model DiningOrderItem {
+  id          String                @id @default(cuid())
+  businessId  String
+  business    Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  sessionId   String
+  session     DiningSession         @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product               @relation(fields: [productId], references: [id])
+  name        String
+  quantity    Decimal               @db.Decimal(12, 3)
+  /// Base price plus modifier deltas, so the check total survives a menu edit.
+  unitPrice   Decimal               @db.Decimal(12, 2)
+  lineTotal   Decimal               @db.Decimal(12, 2)
+  taxRate     Decimal               @default(0) @db.Decimal(5, 2)
+  taxAmount   Decimal               @default(0) @db.Decimal(12, 2)
+  modifiers   Json? // [{ groupId, groupName, optionId, optionName, priceDelta, quantity }]
+  note        String?
+  seat        Int?
+  status      DiningOrderItemStatus @default(ORDERED)
+  /// Set when this line has been settled on a Sale. A check can be paid in
+  /// several item splits; unpaid lines keep this null.
+  saleId      String?
+  sale        Sale?                 @relation(fields: [saleId], references: [id])
+  paidAt      DateTime?
+  createdById String
+  createdBy   User                  @relation(fields: [createdById], references: [id])
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+
+  kitchenLines KitchenTicketLine[]
+
+  @@index([sessionId])
+  @@index([businessId])
+}
+
+// ---------- Kitchen (Step 7) ----------
+
+enum KitchenTicketStatus {
+  NEW
+  ACCEPTED
+  PREPARING
+  READY
+  SERVED
+  VOIDED
+}
+
+/// A printer/screen station at one branch ("Grill", "Bar", "Pass").
+model KitchenStation {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId    String
+  store      Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name       String
+  code       String?
+  isActive   Boolean  @default(true)
+  sortOrder  Int      @default(0)
+  /// Printer this station's tickets fire to. Null means the kitchen display
+  /// only; a KOT/BOT printer is chosen per station.
+  printerId  String?
+  printer    Printer? @relation(fields: [printerId], references: [id], onDelete: SetNull)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  routes  KitchenStationProduct[]
+  tickets KitchenTicket[]
+
+  @@unique([storeId, name])
+  @@index([businessId])
+  @@index([storeId])
+  @@index([printerId])
+}
+
+/// A physical printer at one branch: customer receipt, kitchen (KOT) or bar
+/// (BOT) tickets. The app connects to it directly -- the API server is
+/// off-site and cannot reach a LAN printer -- so this row is the shared
+/// configuration every device reads.
+model Printer {
+  id         String            @id @default(cuid())
+  businessId String
+  business   Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId    String
+  store      Store             @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name       String
+  role       PrinterRole       @default(RECEIPT)
+  connection PrinterConnection @default(NETWORK)
+  /// Network IP/hostname, or a Bluetooth/USB device identifier.
+  host       String?
+  port       Int?              @default(9100)
+  /// ESC_POS | EPSON_EPOS | STAR_CLOUDPRNT
+  protocol   String            @default("ESC_POS")
+  /// 58 or 80 mm thermal paper.
+  paperWidth Int               @default(80)
+  copies     Int               @default(1)
+  /// Print automatically when a round is sent / a sale completes.
+  autoPrint  Boolean           @default(true)
+  isActive   Boolean           @default(true)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  stations KitchenStation[]
+
+  @@index([businessId])
+  @@index([storeId])
+}
+
+/// Which station a menu product fires to at a branch. A product can be routed
+/// to only one station per store; moving it upserts this row.
+model KitchenStationProduct {
+  id         String         @id @default(cuid())
+  businessId String
+  business   Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId    String
+  store      Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  stationId  String
+  station    KitchenStation @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdAt  DateTime       @default(now())
+
+  @@unique([storeId, productId])
+  @@index([businessId])
+  @@index([stationId])
+}
+
+/// One send-to-kitchen round for one station. Snapshot lines hold the text,
+/// choices and seat the guest ordered, so a later menu edit changes nothing.
+model KitchenTicket {
+  id          String              @id @default(cuid())
+  businessId  String
+  business    Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  storeId     String
+  store       Store               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  sessionId   String
+  session     DiningSession       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  stationId   String?
+  station     KitchenStation?     @relation(fields: [stationId], references: [id])
+  code        String // short ticket number shown on the KDS
+  round       Int                 @default(1)
+  status      KitchenTicketStatus @default(NEW)
+  note        String?
+  firedAt     DateTime            @default(now())
+  acceptedAt  DateTime?
+  readyAt     DateTime?
+  servedAt    DateTime?
+  voidedAt    DateTime?
+  createdById String
+  createdBy   User                @relation("TicketCreatedBy", fields: [createdById], references: [id])
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  lines KitchenTicketLine[]
+
+  @@unique([businessId, code])
+  @@index([businessId])
+  @@index([storeId, stationId, status])
+  @@index([sessionId])
+}
+
+/// A ticket line snapshots the ordered item. It keeps its own copy of the
+/// station name so a station rename never rewrites kitchen history.
+model KitchenTicketLine {
+  id                String              @id @default(cuid())
+  ticketId          String
+  ticket            KitchenTicket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  diningOrderItemId String?
+  diningOrderItem   DiningOrderItem?    @relation(fields: [diningOrderItemId], references: [id], onDelete: SetNull)
+  productId         String
+  product           Product             @relation(fields: [productId], references: [id])
+  name              String
+  quantity          Decimal             @db.Decimal(12, 3)
+  modifiers         Json?
+  note              String?
+  seat              Int?
+  stationId         String?
+  stationName       String?
+  status            KitchenTicketStatus @default(NEW)
+  voidReason        String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@index([ticketId])
+  @@index([diningOrderItemId])
+}
+
+// ---------- Recipes (Step 8) ----------
+
+/// What one menu item consumes. The dish itself usually has stockTracked off;
+/// its ingredients are the stock-tracked products deducted on a completed sale.
+model Recipe {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  productId  String   @unique
+  product    Product  @relation("DishRecipe", fields: [productId], references: [id], onDelete: Cascade)
+  name       String?
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  items RecipeItem[]
+
+  @@index([businessId])
+}
+
+model RecipeItem {
+  id                  String   @id @default(cuid())
+  recipeId            String
+  recipe              Recipe   @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  ingredientProductId String
+  ingredient          Product  @relation("RecipeIngredients", fields: [ingredientProductId], references: [id])
+  /// Quantity of the ingredient consumed per one unit of the dish.
+  quantity            Decimal  @db.Decimal(12, 3)
+  /// Snapshot of the ingredient's unit at write time, for reporting.
+  unit                String
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([recipeId, ingredientProductId])
+  @@index([ingredientProductId])
 }

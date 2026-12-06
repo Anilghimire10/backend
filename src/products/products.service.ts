@@ -292,6 +292,16 @@ export class ProductsService {
       where: { id, businessId },
       include: {
         ...this.detailInclude,
+        modifierGroups: {
+          where: { isActive: true },
+          orderBy: { sortOrder: 'asc' },
+          include: {
+            options: {
+              where: { isActive: true },
+              orderBy: { sortOrder: 'asc' },
+            },
+          },
+        },
         stockItems: { select: { storeId: true, quantity: true } },
         variants: {
           where: { isActive: true },

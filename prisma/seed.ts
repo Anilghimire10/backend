@@ -92,6 +92,29 @@ async function main() {
     }
   }
 
+  // Keep the compatibility user row and its membership in step. Existing
+  // databases get a membership here even if the demo data was seeded before
+  // memberships existed.
+  if (owner) {
+    await prisma.businessMember.upsert({
+      where: {
+        businessId_userId: { businessId: business.id, userId: owner.id },
+      },
+      update: { role: owner.role, storeId: owner.storeId },
+      create: {
+        businessId: business.id,
+        userId: owner.id,
+        role: owner.role,
+        storeId: owner.storeId,
+        isActive: owner.isActive,
+      },
+    });
+    await prisma.user.update({
+      where: { id: owner.id },
+      data: { lastActiveBusinessId: business.id },
+    });
+  }
+
   // Already seeded with the rich dummy dataset? Then bail out.
   const marker = await prisma.category.findFirst({
     where: { businessId: business.id, name: 'Beverages' },

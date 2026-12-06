@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { SelectBusinessDto, SwitchBusinessDto } from './dto/business.dto';
 import {
   ResendVerificationDto,
   VerifyEmailDto,
@@ -13,6 +14,7 @@ import {
   ForgotPasswordDto,
   ResetPasswordDto,
 } from './dto/password.dto';
+import { UpdatePreferencesDto } from './dto/preferences.dto';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { AuthUser } from '../common/types/auth-user';
@@ -53,6 +55,18 @@ export class AuthController {
     return this.auth.login(dto);
   }
 
+  /**
+   * Complete sign-in for an account with several businesses when no last
+   * active one is recorded. Takes the short-lived token from /login, never an
+   * access token.
+   */
+  @Throttle(CREDENTIAL_THROTTLE)
+  @Public()
+  @Post('select-business')
+  selectBusiness(@Body() dto: SelectBusinessDto) {
+    return this.auth.selectBusiness(dto);
+  }
+
   @Throttle(CREDENTIAL_THROTTLE)
   @Public()
   @Post('forgot-password')
@@ -70,7 +84,7 @@ export class AuthController {
   @ApiBearerAuth()
   @Post('change-password')
   changePassword(@CurrentUser() user: AuthUser, @Body() dto: ChangePasswordDto) {
-    return this.auth.changePassword(user.userId, dto);
+    return this.auth.changePassword(user.userId, dto, user.businessId);
   }
 
   @ApiBearerAuth()
@@ -79,10 +93,37 @@ export class AuthController {
     return this.auth.logout(user);
   }
 
+  /** Every business the signed-in user can switch to. */
+  @ApiBearerAuth()
+  @Get('businesses')
+  businesses(@CurrentUser() user: AuthUser) {
+    return this.auth.listBusinesses(user.userId, user.businessId);
+  }
+
+  /** Make another membership active and return a token scoped to it. */
+  @ApiBearerAuth()
+  @Post('switch-business')
+  switchBusiness(@CurrentUser() user: AuthUser, @Body() dto: SwitchBusinessDto) {
+    return this.auth.switchBusiness(user, dto);
+  }
+
   @ApiBearerAuth()
   @Get('me')
   async me(@CurrentUser() user: AuthUser) {
     // `impersonation` tells the shop app to show its read-only banner.
-    return { ...(await this.auth.me(user.userId)), impersonation: user.impersonatedBy ?? null };
+    return {
+      ...(await this.auth.me(user.userId, user.businessId)),
+      impersonation: user.impersonatedBy ?? null,
+    };
+  }
+
+  /** Save the signed-in user's UI language (independent of business country). */
+  @ApiBearerAuth()
+  @Patch('me/preferences')
+  updatePreferences(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UpdatePreferencesDto,
+  ) {
+    return this.auth.updatePreferences(user.userId, user.businessId, dto);
   }
 }

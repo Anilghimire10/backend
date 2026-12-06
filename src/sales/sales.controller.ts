@@ -118,4 +118,14 @@ export class SalesController {
   findOne(@CurrentUser() u: AuthUser, @Param('id') id: string) {
     return this.sales.findOne(u.businessId, id);
   }
+
+  /**
+   * Re-render a receipt. A POST (not GET) so the audit interceptor records
+   * who reprinted which receipt, which a plain detail read would not.
+   */
+  @Roles(UserRole.OWNER, UserRole.MANAGER, UserRole.CASHIER)
+  @Post(':id/reprint')
+  reprint(@CurrentUser() u: AuthUser, @Param('id') id: string) {
+    return this.sales.reprint(u.businessId, id);
+  }
 }

@@ -12,6 +12,7 @@ import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { normalizeEmail } from '../common/email';
 import { PrincipalCache } from '../common/principal-cache';
+import { TX_OPTS } from '../common/prisma-tx';
 
 // Lower number = more privileged.
 const ROLE_RANK: Record<UserRole, number> = {
@@ -57,24 +58,39 @@ export class UsersService {
     const storeId = dto.storeId ?? actingStoreId ?? undefined;
 
     const passwordHash = await argon2.hash(dto.password);
-    return this.prisma.user.create({
-      data: {
-        businessId,
-        email,
-        name: dto.name,
-        role: dto.role,
-        storeId,
-        passwordHash,
-        // Verified on creation. The emailVerified gate exists to prove a
-        // self-signup controls the address they registered with; a staff
-        // account is created by an owner/manager who sets the password and
-        // hands it over in person, so there is nothing to prove. Leaving it
-        // false locked every new hire out of login with no way to clear it
-        // (the code-entry screen only exists in the signup flow).
-        emailVerified: true,
-      },
-      select: SAFE_SELECT,
-    });
+    // The user row (legacy compatibility fields) and the membership row that
+    // authorization actually reads are created together: a staff account
+    // without a membership could not sign in to the business it was added to.
+    return this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          businessId,
+          email,
+          name: dto.name,
+          role: dto.role,
+          storeId,
+          passwordHash,
+          lastActiveBusinessId: businessId,
+          // Verified on creation. The emailVerified gate exists to prove a
+          // self-signup controls the address they registered with; a staff
+          // account is created by an owner/manager who sets the password and
+          // hands it over in person, so there is nothing to prove. Leaving it
+          // false locked every new hire out of login with no way to clear it
+          // (the code-entry screen only exists in the signup flow).
+          emailVerified: true,
+        },
+        select: SAFE_SELECT,
+      });
+      await tx.businessMember.create({
+        data: {
+          businessId,
+          userId: user.id,
+          role: dto.role,
+          storeId: storeId ?? null,
+        },
+      });
+      return user;
+    }, TX_OPTS);
   }
 
   findAll(businessId: string) {
@@ -147,11 +163,24 @@ export class UsersService {
       data.tokenVersion = { increment: 1 };
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data,
-      select: SAFE_SELECT,
-    });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id },
+        data,
+        select: SAFE_SELECT,
+      });
+      // Keep the membership (what the JWT principal resolves) in step with
+      // the compatibility fields edited here.
+      await tx.businessMember.updateMany({
+        where: { businessId, userId: id },
+        data: {
+          ...(dto.role !== undefined ? { role: dto.role } : {}),
+          ...(dto.storeId !== undefined ? { storeId: dto.storeId } : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        },
+      });
+      return updated;
+    }, TX_OPTS);
     // Always evict: the cached principal carries the role, the active flag and
     // the tokenVersion this edit may have just changed, and would keep serving
     // the stale copy for the rest of its TTL.
@@ -164,11 +193,20 @@ export class UsersService {
       throw new BadRequestException('You cannot delete yourself');
     }
     await this.findOne(businessId, id);
-    const deactivated = await this.prisma.user.update({
-      where: { id },
-      data: { isActive: false },
-      select: SAFE_SELECT,
-    });
+    const deactivated = await this.prisma.$transaction(async (tx) => {
+      const deactivated = await tx.user.update({
+        where: { id },
+        data: { isActive: false },
+        select: SAFE_SELECT,
+      });
+      // Access to this business ends with the account; the membership stays
+      // as an inactive record rather than being deleted.
+      await tx.businessMember.updateMany({
+        where: { businessId, userId: id },
+        data: { isActive: false },
+      });
+      return deactivated;
+    }, TX_OPTS);
     // JwtStrategy refuses an inactive user, but only once it reaches the
     // database -- a cached principal would keep them working until it expires.
     this.principals.evict(id);

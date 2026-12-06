@@ -6,6 +6,7 @@ import {
 import { randomUUID } from 'crypto';
 import {
   AdjustmentReason,
+  DiningSessionStatus,
   PaymentMethod,
   PaymentType,
   Prisma,
@@ -17,6 +18,7 @@ import { ShiftsService } from '../shifts/shifts.service';
 import { PaymentsService, SETTLE_METHODS } from '../payments/payments.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { MailService } from '../mail/mail.service';
+import { RecipesService } from '../recipes/recipes.service';
 import { AuthUser } from '../common/types/auth-user';
 import { CreateSaleDto, SaleItemDto } from './dto/create-sale.dto';
 import { HoldSaleDto } from './dto/hold-sale.dto';
@@ -27,12 +29,20 @@ import { TX_OPTS } from '../common/prisma-tx';
 import { splitTax } from '../common/tax';
 import { lineRefund, returnRefund } from '../common/refund';
 import { assertOwnStore } from '../common/store-scope';
+import {
+  countryProfile,
+  resolveStoreSettings,
+} from '../common/business-profile';
+import { t } from '../common/i18n';
 
 /** Fields `create()` and `hold()` share to price out a cart. */
 interface SaleLinesInput {
   customerId?: string;
   items: SaleItemDto[];
   discount?: number;
+  serviceCharge?: number;
+  packagingFee?: number;
+  tip?: number;
   prescriptionRef?: string;
 }
 
@@ -57,6 +67,7 @@ export class SalesService {
     private mail: MailService,
     private shifts: ShiftsService,
     private payments: PaymentsService,
+    private recipes: RecipesService,
   ) {}
 
   /** Email a sale's receipt to the customer (or an explicit address). */
@@ -73,7 +84,7 @@ export class SalesService {
       businessName: sale.business?.name ?? 'Your store',
       receiptNo: sale.receiptNo,
       date: sale.createdAt,
-      currency: sale.business?.currency ?? 'USD',
+      currency: sale.currency ?? sale.business?.currency ?? 'USD',
       items: sale.items.map((i) => ({
         name: i.name,
         quantity: Number(i.quantity),
@@ -90,10 +101,45 @@ export class SalesService {
   }
 
   async create(user: AuthUser, dto: CreateSaleDto) {
+    return this.createWithReceiptRetry(() =>
+      this.prisma.$transaction(
+        (tx) => this.createInTransaction(tx, user, dto),
+        TX_OPTS,
+      ),
+    );
+  }
+
+  /**
+   * Run a caller-owned transaction with the receipt-number collision retry.
+   * Dining checkout uses this so several split sales and the session close
+   * commit or roll back together.
+   */
+  runWithReceiptRetry<T>(run: () => Promise<T>) {
+    return this.createWithReceiptRetry(run);
+  }
+
+  /** The whole checkout write, on a transaction the caller owns. */
+  async createInTransaction(
+    tx: Prisma.TransactionClient,
+    user: AuthUser,
+    dto: CreateSaleDto,
+  ) {
     const businessId = user.businessId;
     const storeId = dto.storeId ?? user.storeId;
     if (!storeId) {
       throw new BadRequestException('No store specified for this sale');
+    }
+    if (dto.diningSessionId) {
+      const session = await this.prisma.diningSession.findFirst({
+        where: {
+          id: dto.diningSessionId,
+          businessId,
+          storeId,
+          status: DiningSessionStatus.OPEN,
+        },
+        select: { id: true },
+      });
+      if (!session) throw new BadRequestException('Invalid dining session');
     }
     // Priced-out cart and the till this sale belongs to (if any) — the sale
     // is stamped with it so the shift's Z report can reconcile cash.
@@ -109,11 +155,37 @@ export class SalesService {
     // two branches could ring up a sale at one and have it stamped onto the
     // other branch's drawer. Both Z reports were then wrong, and neither had
     // anything in it to show why.
-    const [{ lines, subtotal, tax, billDiscount, total, taxInclusive }, shiftId] =
-      await Promise.all([
-        this.buildLines(businessId, storeId, dto),
-        this.shifts.resolveShiftId(user, storeId, dto.shiftId),
-      ]);
+    const [
+      {
+        lines,
+        subtotal,
+        tax,
+        billDiscount,
+        total,
+        taxInclusive,
+        taxEnabled,
+        country,
+        currency,
+        taxConfig,
+        serviceCharge,
+        packagingFee,
+        tip,
+      },
+      shiftId,
+    ] = await Promise.all([
+      this.buildLines(businessId, storeId, dto),
+      this.shifts.resolveShiftId(user, storeId, dto.shiftId),
+    ]);
+
+    // A dish with a recipe consumes ingredients instead of its own balance.
+    // Read before the transaction so validation can't half-write a sale, and
+    // reused by the stock step below.
+    const recipeMap = await this.recipes.recipeMapForProducts(
+      businessId,
+      lines.map((l) => l.productId),
+    );
+    const dishHasRecipe = (productId: string) =>
+      (recipeMap.get(productId)?.items.length ?? 0) > 0;
 
     // Serialised goods: one scanned serial per unit, checked before the
     // transaction so a bad scan never half-writes a sale.
@@ -135,12 +207,62 @@ export class SalesService {
       );
     }
 
-    const requestedMethod = dto.paymentMethod ?? PaymentMethod.CASH;
-    // How much is actually paid now. A CREDIT sale defaults to nothing paid;
-    // otherwise the full total unless the caller passes a smaller amount.
-    const rawPaid =
-      dto.amountPaid ?? (requestedMethod === PaymentMethod.CREDIT ? 0 : total);
-    const amountPaid = round2(Math.min(Math.max(rawPaid, 0), total));
+    // Tenders recorded against this sale. The single-tender path keeps the
+    // existing cash/card/credit behaviour; a split bill can hand over several
+    // rows (two cards, cash + card) that must add up to what was paid now.
+    let amountPaid: number;
+    let paymentMethod: PaymentMethod;
+    let paymentRows: { method: PaymentMethod; amount: number }[];
+    if (dto.payments?.length) {
+      const rows = dto.payments.map((p) => ({
+        method: p.method,
+        amount: round2(p.amount),
+      }));
+      if (rows.some((r) => r.amount <= 0)) {
+        throw new BadRequestException('Every payment must be greater than zero');
+      }
+      const paid = round2(rows.reduce((sum, r) => sum + r.amount, 0));
+      if (paid > total + 0.005) {
+        throw new BadRequestException('Payments exceed the sale total');
+      }
+      amountPaid = round2(Math.min(paid, total));
+      const methods = new Set(rows.map((r) => r.method));
+      paymentMethod =
+        amountPaid < total
+          ? amountPaid > 0
+            ? PaymentMethod.MIXED
+            : PaymentMethod.CREDIT
+          : methods.size === 1
+            ? rows[0].method
+            : PaymentMethod.MIXED;
+      paymentRows = rows;
+    } else {
+      const requestedMethod = dto.paymentMethod ?? PaymentMethod.CASH;
+      // How much is actually paid now. A CREDIT sale defaults to nothing paid;
+      // otherwise the full total unless the caller passes a smaller amount.
+      const rawPaid =
+        dto.amountPaid ?? (requestedMethod === PaymentMethod.CREDIT ? 0 : total);
+      amountPaid = round2(Math.min(Math.max(rawPaid, 0), total));
+      // Record the real payment state: nothing paid -> CREDIT, part paid ->
+      // MIXED, fully paid -> whatever tender the cashier chose.
+      paymentMethod =
+        amountPaid < total
+          ? amountPaid > 0
+            ? PaymentMethod.MIXED
+            : PaymentMethod.CREDIT
+          : requestedMethod;
+      // How the part paid now was actually handed over. The sale says MIXED
+      // for "part paid, part owed", but MIXED is not a tender: booked that
+      // way, a card part-payment was counted into the drawer as cash and the
+      // cashier came up short at close by exactly that much. So the payment
+      // row carries the tender the cashier picked; one that names no tender
+      // (CREDIT with something paid, or a legacy MIXED) is cash.
+      const tender = SETTLE_METHODS.includes(requestedMethod)
+        ? requestedMethod
+        : PaymentMethod.CASH;
+      paymentRows =
+        amountPaid > 0 ? [{ method: tender, amount: amountPaid }] : [];
+    }
     // Whatever is left becomes the customer's credit (their outstanding due).
     const creditDue = round2(total - amountPaid);
     if (creditDue > 0 && !dto.customerId) {
@@ -148,28 +270,10 @@ export class SalesService {
         'A customer is required when part of the sale is left on credit',
       );
     }
-    // Record the real payment state: nothing paid -> CREDIT, part paid -> MIXED,
-    // fully paid -> whatever tender the cashier chose (cash/card/mobile).
-    const paymentMethod =
-      creditDue > 0
-        ? amountPaid > 0
-          ? PaymentMethod.MIXED
-          : PaymentMethod.CREDIT
-        : requestedMethod;
-    // How the part paid now was actually handed over. The sale says MIXED
-    // for "part paid, part owed", but MIXED is not a tender: booked that way,
-    // a card part-payment was counted into the drawer as cash and the
-    // cashier came up short at close by exactly that much. So the payment row
-    // carries the tender the cashier picked; one that names no tender (CREDIT
-    // with something paid, or a legacy MIXED) is cash, the counter default.
-    const tender = SETTLE_METHODS.includes(requestedMethod)
-      ? requestedMethod
-      : PaymentMethod.CASH;
 
-    return this.createWithReceiptRetry(async () => this.prisma.$transaction(async (tx) => {
-      const receiptNo = await this.nextReceiptNo(tx, businessId);
+    const receiptNo = await this.nextReceiptNo(tx, businessId);
 
-      const sale = await tx.sale.create({
+    const sale = await tx.sale.create({
         data: {
           businessId,
           storeId,
@@ -183,8 +287,16 @@ export class SalesService {
           tax,
           total,
           taxInclusive,
+          taxEnabled,
+          country,
+          currency,
+          taxConfig,
           paymentMethod,
           amountPaid,
+          serviceCharge,
+          packagingFee,
+          tip,
+          diningSessionId: dto.diningSessionId,
           prescriptionRef: dto.prescriptionRef,
           note: dto.note,
           items: {
@@ -197,23 +309,28 @@ export class SalesService {
               discount: l.discount,
               taxRate: l.taxRate,
               lineTotal: l.lineTotal,
+              note: l.note,
+              seat: l.seat,
+              ...(l.modifiers.length
+                ? { modifiers: { create: l.modifiers } }
+                : {}),
             })),
           },
         },
-        include: { items: true },
+        include: { items: { include: { modifiers: true } } },
       });
 
       // What the customer actually handed over now. A fully-credit sale hands
       // over nothing, so it gets no row -- the debt is the sale, not a
       // payment, and inventing a zero payment would put an empty line on
       // every statement.
-      if (amountPaid > 0) {
+      for (const row of paymentRows) {
         await this.payments.record(
           {
             businessId,
             type: PaymentType.SALE,
-            amount: amountPaid,
-            method: tender,
+            amount: row.amount,
+            method: row.method,
             saleId: sale.id,
             customerId: dto.customerId ?? null,
             storeId,
@@ -226,9 +343,12 @@ export class SalesService {
 
       // Deduct stock (blocks overselling) and consume batches FEFO -- batched
       // so an N-line sale costs a handful of round trips, not O(N).
-      await this.inventory.applyMovementsBatch(
-        tx,
-        lines.map((l) => ({
+      //
+      // A recipe dish is never deducted twice: its own balance is skipped and
+      // its ingredients are deducted instead, in this same transaction.
+      const directStock = lines
+        .filter((l) => l.stockTracked && !dishHasRecipe(l.productId))
+        .map((l) => ({
           businessId,
           storeId,
           productId: l.productId,
@@ -236,9 +356,29 @@ export class SalesService {
           quantity: -l.quantity,
           userId: user.userId,
           reference: sale.id,
-        })),
+        }));
+      const recipeStock = lines.flatMap((l) => {
+        const recipe = recipeMap.get(l.productId);
+        if (!recipe?.items.length) return [];
+        return recipe.items.map((ri) => ({
+          businessId,
+          storeId,
+          productId: ri.ingredientProductId,
+          type: StockMovementType.SALE,
+          quantity: -round3(ri.quantity * l.quantity),
+          userId: user.userId,
+          reference: sale.id,
+          note: `Recipe for ${l.name}`,
+        }));
+      });
+      await this.inventory.applyMovementsBatch(tx, [
+        ...directStock,
+        ...recipeStock,
+      ]);
+      const batchTracked = lines.filter(
+        (l) =>
+          l.stockTracked && l.trackBatches && !dishHasRecipe(l.productId),
       );
-      const batchTracked = lines.filter((l) => l.trackBatches);
       if (batchTracked.length) {
         await this.consumeBatchesFEFOBatch(
           tx,
@@ -265,7 +405,6 @@ export class SalesService {
       }
 
       return sale;
-    }, TX_OPTS));
   }
 
   /**
@@ -311,11 +450,18 @@ export class SalesService {
     if (!storeId) {
       throw new BadRequestException('No store specified for this sale');
     }
-    const { lines, subtotal, tax, billDiscount, total, taxInclusive } = await this.buildLines(
-      businessId,
-      storeId,
-      dto,
-    );
+    const {
+      lines,
+      subtotal,
+      tax,
+      billDiscount,
+      total,
+      taxInclusive,
+      taxEnabled,
+      country,
+      currency,
+      taxConfig,
+    } = await this.buildLines(businessId, storeId, dto);
 
     return this.prisma.sale.create({
       data: {
@@ -330,6 +476,10 @@ export class SalesService {
         tax,
         total,
         taxInclusive,
+        taxEnabled,
+        country,
+        currency,
+        taxConfig,
         paymentMethod: PaymentMethod.CASH,
         amountPaid: 0,
         prescriptionRef: dto.prescriptionRef,
@@ -344,10 +494,15 @@ export class SalesService {
             discount: l.discount,
             taxRate: l.taxRate,
             lineTotal: l.lineTotal,
+            note: l.note,
+            seat: l.seat,
+            ...(l.modifiers.length
+              ? { modifiers: { create: l.modifiers } }
+              : {}),
           })),
         },
       },
-      include: { items: true },
+      include: { items: { include: { modifiers: true } } },
     });
   }
 
@@ -359,7 +514,9 @@ export class SalesService {
   async resumeHeld(businessId: string, id: string) {
     const sale = await this.prisma.sale.findFirst({
       where: { id, businessId, status: SaleStatus.HELD },
-      include: { items: { include: { product: true } } },
+      include: {
+        items: { include: { product: true, modifiers: true } },
+      },
     });
     if (!sale) throw new NotFoundException('Held sale not found');
 
@@ -383,6 +540,14 @@ export class SalesService {
           quantity: Number(i.quantity),
           unitPrice: unitPrice !== currentPrice ? unitPrice : undefined,
           discount: Number(i.discount) || undefined,
+          modifiers: i.modifiers.length
+            ? i.modifiers.map((m) => ({
+                optionId: m.optionId,
+                quantity: m.quantity,
+              }))
+            : undefined,
+          note: i.note ?? undefined,
+          seat: i.seat ?? undefined,
         };
       }),
     };
@@ -396,6 +561,20 @@ export class SalesService {
     if (!sale) throw new NotFoundException('Held sale not found');
     await this.prisma.sale.delete({ where: { id: sale.id } });
     return { message: 'Held sale discarded' };
+  }
+
+  /**
+   * Price a set of menu lines without writing a sale. Dining uses this when
+   * items are added to an open check so the total shown to the guest is the
+   * same arithmetic checkout will use.
+   */
+  priceMenuLines(
+    user: AuthUser,
+    storeId: string,
+    items: SaleItemDto[],
+    discount = 0,
+  ) {
+    return this.buildLines(user.businessId, storeId, { items, discount });
   }
 
   /**
@@ -546,17 +725,30 @@ export class SalesService {
         where: {
           id: { in: found.items.map((i) => i.productId) },
           businessId,
-          OR: [{ trackSerials: true }, { trackBatches: true }],
         },
-        select: { id: true, trackSerials: true, trackBatches: true },
+        select: {
+          id: true,
+          trackSerials: true,
+          trackBatches: true,
+          stockTracked: true,
+        },
       }),
       // The refund comes out of the drawer at the counter now, not the one the
       // sale was rung up on: a return a week later is paid from today's till,
       // and that till's count is the one it has to explain.
       this.shifts.resolveShiftId(user, found.storeId, dto.shiftId),
     ]);
+    const recipeMap = await this.recipes.recipeMapForProducts(
+      businessId,
+      found.items.map((i) => i.productId),
+    );
     const serialised = new Set(trackedProducts.filter((p) => p.trackSerials).map((p) => p.id));
     const batched = new Set(trackedProducts.filter((p) => p.trackBatches).map((p) => p.id));
+    // A dish that never held its own stock (its ingredients were deducted)
+    // must not add stock back on a return.
+    const untracked = new Set(
+      trackedProducts.filter((p) => p.stockTracked === false).map((p) => p.id),
+    );
 
     return this.prisma.$transaction(async (tx) => {
       // One return per sale at a time. Everything below reads the sale after
@@ -595,6 +787,38 @@ export class SalesService {
         tx,
         dto.items.flatMap((r) => {
           const item = itemMap.get(r.saleItemId)!;
+          const recipe = recipeMap.get(item.productId);
+          if (recipe?.items.length) {
+            // A prepared dish cannot go back on the shelf. Record the
+            // ingredient reversal and the matching write-off so the history
+            // explains both sides, instead of silently inflating stock.
+            return recipe.items.flatMap((ri) => {
+              const qty = round3(ri.quantity * r.quantity);
+              const base = {
+                businessId,
+                storeId: sale.storeId,
+                productId: ri.ingredientProductId,
+                userId: user.userId,
+                reference: sale.id,
+              };
+              return [
+                {
+                  ...base,
+                  type: StockMovementType.RETURN_IN,
+                  quantity: qty,
+                  note: reason ?? `Returned dish: ${item.name}`,
+                },
+                {
+                  ...base,
+                  type: StockMovementType.ADJUSTMENT,
+                  quantity: -qty,
+                  reason: AdjustmentReason.DAMAGE,
+                  note: `Returned prepared dish; ingredients not restocked: ${item.name}`,
+                },
+              ];
+            });
+          }
+          if (untracked.has(item.productId)) return [];
           const back = {
             businessId,
             storeId: sale.storeId,
@@ -840,29 +1064,94 @@ export class SalesService {
     return result;
   }
 
-  async findOne(businessId: string, id: string) {
-    const sale = await this.prisma.sale.findFirst({
+  /**
+   * Re-render a receipt. The controller's POST makes the audit interceptor
+   * log `sales.reprint`, so a reprint is traceable without a second write.
+   */
+  async reprint(businessId: string, id: string) {
+    return this.findOne(businessId, id);
+  }
+
+  async findOne(businessId: string, id: string) {    const sale = await this.prisma.sale.findFirst({
       where: { id, businessId },
       include: {
-        items: true,
+        items: { include: { modifiers: true } },
         // Serialised units that went out on this sale -- printed on the bill
         // and used for warranty lookups.
         serials: { select: { productId: true, serialNumber: true, status: true } },
         customer: true,
         user: { select: { id: true, name: true } },
-        store: { select: { id: true, name: true, address: true, phone: true } },
+        store: {
+          select: {
+            id: true,
+            name: true,
+            address: true,
+            phone: true,
+            currency: true,
+            timezone: true,
+            receiptHeader: true,
+            receiptFooter: true,
+            receiptShowTaxId: true,
+          },
+        },
         business: {
           select: {
             name: true,
+            country: true,
             currency: true,
+            timezone: true,
             taxId: true,
             showTaxIdOnBill: true,
+            taxInclusive: true,
+            taxEnabled: true,
+            receiptHeader: true,
+            receiptFooter: true,
           },
         },
       },
     });
     if (!sale) throw new NotFoundException('Sale not found');
-    return sale;
+
+    // What a reprint should show: the settings in force at checkout, with the
+    // branch's receipt header/footer override (if any). Money values do not
+    // move when the business/branch config changes later.
+    const country = sale.country ?? sale.business.country;
+    const profile = country ? countryProfile(country) : null;
+    const receiptLocale = profile?.locale ?? 'en';
+    const receiptSettings = {
+      country,
+      currency: sale.currency ?? sale.business.currency,
+      timezone: sale.store.timezone ?? sale.business.timezone,
+      locale: receiptLocale,
+      zeroDecimalCurrency: profile?.zeroDecimalCurrency ?? false,
+      taxEnabled: sale.taxEnabled,
+      taxInclusive: sale.taxInclusive,
+      receiptHeader:
+        sale.store.receiptHeader ?? sale.business.receiptHeader ?? null,
+      receiptFooter:
+        sale.store.receiptFooter ?? sale.business.receiptFooter ?? null,
+      receiptShowTaxId:
+        sale.store.receiptShowTaxId ?? sale.business.showTaxIdOnBill,
+      // Localized labels the receipt renderer can print as-is. Missing
+      // languages fall back to English in `t`, never to a blank line.
+      labels: {
+        subtotal: t(receiptLocale, 'receipt.subtotal'),
+        discount: t(receiptLocale, 'receipt.discount'),
+        tax: t(receiptLocale, 'receipt.tax'),
+        serviceCharge: t(receiptLocale, 'receipt.serviceCharge'),
+        packagingFee: t(receiptLocale, 'receipt.packagingFee'),
+        tip: t(receiptLocale, 'receipt.tip'),
+        total: t(receiptLocale, 'receipt.total'),
+        paid: t(receiptLocale, 'receipt.paid'),
+        change: t(receiptLocale, 'receipt.change'),
+        cash: t(receiptLocale, 'receipt.cash'),
+        card: t(receiptLocale, 'receipt.card'),
+        mobile: t(receiptLocale, 'receipt.mobile'),
+        credit: t(receiptLocale, 'receipt.credit'),
+        thankYou: t(receiptLocale, 'receipt.thankYou'),
+      },
+    };
+    return { ...sale, receiptSettings };
   }
 
   // ---- helpers ----
@@ -944,13 +1233,6 @@ export class SalesService {
     `;
   }
 
-  private async assertStore(businessId: string, storeId: string) {
-    const store = await this.prisma.store.findFirst({
-      where: { id: storeId, businessId },
-    });
-    if (!store) throw new BadRequestException('Invalid store');
-  }
-
   private async assertCustomer(businessId: string, customerId: string) {
     const customer = await this.prisma.customer.findFirst({
       where: { id: customerId, businessId },
@@ -966,26 +1248,98 @@ export class SalesService {
   ) {
     // Independent reads -- run concurrently instead of one round trip each.
     const productIds = dto.items.map((i) => i.productId);
-    const [, , business, products] = await Promise.all([
-      this.assertStore(businessId, storeId),
+    const [store, , business, products] = await Promise.all([
+      this.prisma.store.findFirst({
+        where: { id: storeId, businessId },
+        select: {
+          currency: true,
+          timezone: true,
+          taxEnabled: true,
+          taxInclusive: true,
+          receiptHeader: true,
+          receiptFooter: true,
+          receiptShowTaxId: true,
+        },
+      }),
       dto.customerId
         ? this.assertCustomer(businessId, dto.customerId)
         : Promise.resolve(),
       this.prisma.business.findUnique({
         where: { id: businessId },
-        select: { taxEnabled: true, taxInclusive: true },
+        select: {
+          country: true,
+          currency: true,
+          timezone: true,
+          taxEnabled: true,
+          taxInclusive: true,
+          showTaxIdOnBill: true,
+          receiptHeader: true,
+          receiptFooter: true,
+        },
       }),
       this.prisma.product.findMany({
-        where: { id: { in: productIds }, businessId, isActive: true },
+        where: { id: { in: productIds }, businessId },
+        include: {
+          tax: { select: { id: true, name: true, rate: true } },
+          modifierGroups: {
+            where: { isActive: true },
+            orderBy: { sortOrder: 'asc' },
+            include: {
+              options: {
+                where: { isActive: true },
+                orderBy: { sortOrder: 'asc' },
+              },
+            },
+          },
+        },
       }),
     ]);
+    if (!store) throw new BadRequestException('Invalid store');
+    if (!business) throw new BadRequestException('Invalid business');
+    // Branch overrides win; otherwise the business value applies.
+    const settings = resolveStoreSettings(business, store);
     // Master tax switch: when off, no line charges tax regardless of product.
-    const taxEnabled = business?.taxEnabled ?? true;
+    const taxEnabled = settings.taxEnabled;
     // Whether shelf prices already contain their tax.
-    const taxInclusive = business?.taxInclusive ?? false;
+    const taxInclusive = settings.taxInclusive;
     const productMap = new Map(products.map((p) => [p.id, p]));
-    if (productMap.size !== new Set(productIds).size) {
-      throw new BadRequestException('One or more products are invalid');
+    for (const item of dto.items) {
+      const product = productMap.get(item.productId);
+      // A dining line snapshots its tax/modifiers, so a dish deactivated after
+      // the guest ordered can still be paid. An ordinary sale may only ring up
+      // products that are currently on the menu.
+      const snapshot =
+        item.snapshotTaxRate !== undefined ||
+        (item.snapshotModifiers?.length ?? 0) > 0;
+      if (!product || (!product.isActive && !snapshot)) {
+        throw new BadRequestException('One or more products are invalid');
+      }
+    }
+
+    // Every chosen modifier must be an active option of an active group that
+    // belongs to that same product. Built as one map so an option id from
+    // another item (or another tenant) can never be charged onto this line.
+    const optionIds = dto.items.flatMap((i) =>
+      (i.modifiers ?? []).map((m) => m.optionId),
+    );
+    const optionMap = new Map<
+      string,
+      {
+        option: { id: string; name: string; priceDelta: Prisma.Decimal };
+        group: { id: string; productId: string; name: string };
+      }
+    >();
+    for (const product of products) {
+      for (const group of product.modifierGroups ?? []) {
+        for (const option of group.options) {
+          optionMap.set(option.id, { option, group });
+        }
+      }
+    }
+    for (const id of optionIds) {
+      if (!optionMap.has(id)) {
+        throw new BadRequestException('One or more modifiers are invalid');
+      }
     }
 
     // Pharmacy: block Rx items without a prescription reference
@@ -998,12 +1352,79 @@ export class SalesService {
 
     const lines = dto.items.map((i) => {
       const product = productMap.get(i.productId)!;
+      let selected: {
+        groupId: string | null;
+        groupName: string;
+        optionId: string | null;
+        optionName: string;
+        priceDelta: number;
+        quantity: number;
+      }[];
+      if (i.snapshotModifiers?.length) {
+        // Already priced and recorded on the dining check; do not re-read the
+        // live menu, which may have changed since the guest ordered.
+        selected = i.snapshotModifiers.map((m) => ({
+          groupId: m.groupId ?? null,
+          groupName: m.groupName,
+          optionId: m.optionId ?? null,
+          optionName: m.optionName,
+          priceDelta: m.priceDelta ?? 0,
+          quantity: m.quantity ?? 1,
+        }));
+      } else {
+        // Merge repeats of the same option on one line so a picker that adds
+        // "extra cheese" twice is priced and counted as two, not two rows.
+        const picks = new Map<string, number>();
+        for (const m of i.modifiers ?? []) {
+          picks.set(m.optionId, (picks.get(m.optionId) ?? 0) + (m.quantity ?? 1));
+        }
+        selected = [...picks.entries()].map(([optionId, quantity]) => {
+          const hit = optionMap.get(optionId)!;
+          if (hit.group.productId !== product.id) {
+            throw new BadRequestException(
+              `"${hit.option.name}" is not a choice for ${product.name}`,
+            );
+          }
+          return {
+            groupId: hit.group.id,
+            groupName: hit.group.name,
+            optionId: hit.option.id,
+            optionName: hit.option.name,
+            priceDelta: Number(hit.option.priceDelta),
+            quantity,
+          };
+        });
+        // Required/optional quotas are checked per group, against the whole
+        // product's active groups so a missing required pick is refused.
+        for (const group of product.modifierGroups ?? []) {
+          const picked = selected
+            .filter((s) => s.groupId === group.id)
+            .reduce((sum, s) => sum + s.quantity, 0);
+          if (picked < group.minSelect) {
+            throw new BadRequestException(
+              `Choose at least ${group.minSelect} for "${group.name}"`,
+            );
+          }
+          if (picked > group.maxSelect) {
+            throw new BadRequestException(
+              `Choose no more than ${group.maxSelect} for "${group.name}"`,
+            );
+          }
+        }
+      }
+      const modifierUnit = round2(
+        selected.reduce((sum, s) => sum + s.priceDelta * s.quantity, 0),
+      );
       const unitPrice = i.unitPrice ?? Number(product.sellingPrice);
       const itemDiscount = i.discount ?? 0;
-      const lineAmount = round2(unitPrice * i.quantity - itemDiscount);
+      const lineAmount = round2((unitPrice + modifierUnit) * i.quantity - itemDiscount);
       if (lineAmount < 0) throw new BadRequestException('Discount exceeds line total');
-      // Tax applies only when the master switch is on AND the product is taxable.
-      const taxRate = taxEnabled && product.isTaxable ? Number(product.taxRate) : 0;
+      // Tax applies only when the master switch is on AND the product is
+      // taxable. A dining line carries the rate it was ordered under so a
+      // later rate change cannot reprice the guest's food.
+      const taxRate =
+        i.snapshotTaxRate ??
+        (taxEnabled && product.isTaxable ? Number(product.taxRate) : 0);
       const { net: lineNet, tax: lineTax, total: lineTotal } = splitTax(
         lineAmount,
         taxRate,
@@ -1020,18 +1441,72 @@ export class SalesService {
         lineNet,
         lineTax,
         lineTotal,
+        modifierUnit,
         trackBatches: product.trackBatches,
         trackSerials: product.trackSerials,
+        stockTracked: product.stockTracked !== false,
         serials: i.serials,
+        modifiers: selected,
+        note: i.note ?? null,
+        seat: i.seat ?? null,
       };
     });
 
     const subtotal = round2(lines.reduce((s, l) => s + l.lineNet, 0));
     const tax = round2(lines.reduce((s, l) => s + l.lineTax, 0));
     const billDiscount = dto.discount ?? 0;
-    const total = round2(subtotal + tax - billDiscount);
+    // Charges are documented as post-tax, non-taxable additions:
+    //   total = net + tax - bill discount + service + packaging + tip.
+    const serviceCharge = round2(dto.serviceCharge ?? 0);
+    const packagingFee = round2(dto.packagingFee ?? 0);
+    const tip = round2(dto.tip ?? 0);
+    const total = round2(
+      subtotal + tax - billDiscount + serviceCharge + packagingFee + tip,
+    );
     if (total < 0) throw new BadRequestException('Discount exceeds sale total');
 
-    return { lines, subtotal, tax, billDiscount, total, taxInclusive };
+    // Snapshot the tax configuration actually used, not just the totals:
+    // a later rate change must not rewrite what an old receipt explains.
+    const taxes = new Map<
+      string,
+      { id: string; name: string; rate: number }
+    >();
+    for (const product of products) {
+      if (product.tax) {
+        taxes.set(product.tax.id, {
+          id: product.tax.id,
+          name: product.tax.name,
+          rate: Number(product.tax.rate),
+        });
+      }
+    }
+    const taxConfig: Prisma.InputJsonObject = {
+      country: settings.country,
+      currency: settings.currency,
+      timezone: settings.timezone,
+      locale: settings.locale,
+      taxEnabled,
+      taxInclusive,
+      taxLabel: settings.country
+        ? countryProfile(settings.country).taxLabel
+        : 'Tax',
+      taxes: [...taxes.values()],
+    };
+
+    return {
+      lines,
+      subtotal,
+      tax,
+      billDiscount,
+      serviceCharge,
+      packagingFee,
+      tip,
+      total,
+      taxInclusive,
+      taxEnabled,
+      country: settings.country,
+      currency: settings.currency,
+      taxConfig,
+    };
   }
 }
